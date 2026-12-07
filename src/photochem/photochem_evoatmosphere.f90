@@ -1,13 +1,13 @@
 module photochem_evoatmosphere
-  use photochem_const, only: dp, m_str_len
+  use photochem_const, only: dp, s_str_len, m_str_len
   use photochem_data, only: PhotochemData, ParticleXsections
   use photochem_vars, only: PhotochemVars, PressureTempEddProfile, &
-                            TOAPressureMaintenance
+                            TOAPressureMaintenance, CustomOpticalProperties
   use photochem_wrk, only: PhotochemWrk
   implicit none
 
   private
-  public :: EvoAtmosphere, ProductionLoss
+  public :: EvoAtmosphere, EvoAtmosphereState, ProductionLoss
 
   !> Process-resolved production and loss rates for one chemical species.
   !!
@@ -31,7 +31,7 @@ module photochem_evoatmosphere
 
   !> Internal transactional handoff used to validate atmospheric changes
   !! before committing them to the live model.
-  type :: AtmosphereState
+  type :: AtmosphereCandidate
     real(dp) :: bottom_atmos
     real(dp) :: top_atmos
     real(dp) :: trop_alt
@@ -51,9 +51,44 @@ module photochem_evoatmosphere
 
     ! Persistent atmospheric-profile configuration associated with the state.
     type(PressureTempEddProfile) :: press_temp_edd_profile
+    type(CustomOpticalProperties) :: custom_optical_properties
     type(TOAPressureMaintenance) :: toa_pressure_maintenance
   contains
-    procedure :: allocate => AtmosphereState_allocate
+    procedure :: allocate => AtmosphereCandidate_allocate
+  end type
+
+  !> Independent atmospheric snapshot for initialization and persistence.
+  !!
+  !! Owns copies of the primary atmospheric fields and persistent-profile
+  !! configuration. Derived atmospheric properties are recomputed on restore.
+  !! Compatibility metadata describe the source species ordering and planet
+  !! mass; they do not establish complete mechanism or optical-data equivalence.
+  !! General solver settings, callbacks, integration time, and solver history
+  !! are not included.
+  type :: EvoAtmosphereState
+    character(len=s_str_len), allocatable :: species_names(:) !! Ordered species names, including hv and M.
+    integer :: nq !! Number of evolved particle and gas species.
+    integer :: ng !! Number of gas species, including short-lived gases.
+    integer :: nsl !! Number of short-lived gas species.
+    real(dp) :: planet_mass !! Planet mass (g).
+
+    real(dp) :: bottom_atmos
+    real(dp) :: top_atmos
+    real(dp) :: trop_alt
+    real(dp), allocatable :: z(:)
+    real(dp), allocatable :: dz(:)
+    real(dp), allocatable :: temperature(:)
+    real(dp), allocatable :: edd(:)
+    real(dp), allocatable :: particle_radius(:,:)
+    real(dp), allocatable :: usol(:,:)
+    real(dp) :: planet_radius
+
+    type(PressureTempEddProfile) :: press_temp_edd_profile
+    type(CustomOpticalProperties) :: custom_optical_properties
+    type(TOAPressureMaintenance) :: toa_pressure_maintenance
+  contains
+    procedure :: save_to_h5 => EvoAtmosphereState_save_to_h5
+    procedure :: initialize_from_h5 => EvoAtmosphereState_initialize_from_h5
   end type
 
   !> A one-dimensional photochemical model.
@@ -77,6 +112,8 @@ module photochem_evoatmosphere
     procedure :: initialize_from_atmosphere_file
     procedure :: initialize_atmosphere_z
     procedure :: initialize_atmosphere_p
+    procedure :: model_state
+    procedure :: initialize_from_state
     procedure, private :: require_atmosphere_initialized
 
     !~~ photochem_evoatmosphere_rhs.f90 ~~!
@@ -112,6 +149,8 @@ module photochem_evoatmosphere
     procedure :: set_temperature
     procedure :: set_press_temp_edd
     procedure :: set_press_temp_edd_profile
+    procedure :: set_custom_optical_properties
+    procedure :: unset_custom_optical_properties
     procedure :: clear_press_temp_edd_profile
 
     !~~ photochem_evoatmosphere_grid.f90 ~~!
@@ -123,19 +162,126 @@ module photochem_evoatmosphere
     module procedure :: create_EvoAtmosphere_static
   end interface
 
+  interface EvoAtmosphereState
+    module procedure :: create_EvoAtmosphereState
+    module procedure :: load_EvoAtmosphereState
+  end interface
+
   interface
+    !> Install external aerosol optics on a hydrostatic pressure grid.
+    !! Spectral and log10-pressure interpolation use constant extrapolation.
+    !! TAU_MODE_DZ is extinction per cm; TAU_MODE_DLOG10P is extinction per
+    !! pressure decade, converted with dz/(scale_height*ln(10)) at layer centers.
+    !! The prescription is additive to built-in optics and persists across grid
+    !! changes and snapshots. Requires an inactive stepper; radiative work is
+    !! refreshed on the next atmospheric preparation.
+    module subroutine set_custom_optical_properties(self, wv, P, dtau, w0, g0, tau_mode, err)
+      class(EvoAtmosphere), intent(inout) :: self
+      real(dp), intent(in) :: wv(:) !! Increasing wavelength (nm).
+      real(dp), intent(in) :: P(:) !! Decreasing hydrostatic pressure (dyn/cm^2).
+      real(dp), intent(in) :: dtau(:,:) !! Extinction, shape (size(P),size(wv)); units depend on tau_mode.
+      real(dp), intent(in) :: w0(:,:), g0(:,:) !! Dimensionless albedo and asymmetry, shape as dtau.
+      integer, intent(in) :: tau_mode
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+    module subroutine unset_custom_optical_properties(self, err)
+      class(EvoAtmosphere), intent(inout) :: self
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+  end interface
+  interface
+
+    !~~ photochem_evoatmosphere_state.f90 ~~!
+
+    !> Load an independent snapshot from a versioned HDF5 state file.
+    !! Uses the same validation as the field-based constructor. No model or
+    !! reaction data are needed to load the snapshot. Check `err` before use.
+    module function load_EvoAtmosphereState(filename, err) result(state)
+      character(*), intent(in) :: filename !! HDF5 snapshot filename.
+      character(:), allocatable, intent(out) :: err
+      type(EvoAtmosphereState) :: state
+    end function
+
+    !> Replace this snapshot from an HDF5 file after successful validation.
+    !! Reported read or validation errors leave the existing object unchanged.
+    !! Schema guards precede h5fortran reads; unexpected library I/O failures
+    !! can still terminate the process through h5fortran's error stop.
+    module subroutine EvoAtmosphereState_initialize_from_h5(self, filename, err)
+      class(EvoAtmosphereState), intent(inout) :: self
+      character(*), intent(in) :: filename !! HDF5 snapshot filename.
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+
+    !> Save a validated snapshot as uncompressed HDF5, schema version 1.
+    !!
+    !! Writes a temporary sibling file and renames it only after a successful
+    !! close. Existing destinations are replaced if the platform permits the
+    !! rename; failures preserve the existing file. The source is unchanged.
+    !! Dataset groups are compatibility, atmosphere, press_temp_edd_profile,
+    !! and toa_pressure_maintenance, with a root schema_version integer.
+    !! Scalars use scalar datasets; flags are integers 0 or 1. Real values are
+    !! float64 and species names are fixed-width strings. Two-dimensional
+    !! Fortran arrays (species,layer) appear as (layer,species) in h5py.
+    !! Predictable input errors return through err. Unexpected filesystem or
+    !! library failures can still trigger h5fortran's error stop; the temporary
+    !! file protects an existing destination but may remain after termination.
+    module subroutine EvoAtmosphereState_save_to_h5(self, filename, err)
+      class(EvoAtmosphereState), target, intent(in) :: self
+      character(*), intent(in) :: filename !! Destination HDF5 filename.
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+
+    module subroutine validate_atmosphere_state(state, err)
+      type(EvoAtmosphereState), intent(in) :: state
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+
+    !> Construct an independent atmospheric snapshot from primary fields.
+    !!
+    !! Validates internal consistency without requiring a live model. All
+    !! arrays, including arrays in the profile configuration, are copied.
+    !! Species order is particles, evolved gases, short-lived gases, hv, M.
+    !! Layer arrays run from bottom to top; no interpolation, normalization,
+    !! clipping, or profile synchronization is performed. Finite negative trace
+    !! densities are permitted when total gas density remains positive.
+    !! Destination compatibility and derived properties are checked separately
+    !! by [[EvoAtmosphere:initialize_from_state]]. Use the result only if `err`
+    !! is unallocated.
+    module function create_EvoAtmosphereState(species_names, nq, ng, nsl, planet_mass, &
+        bottom_atmos, top_atmos, trop_alt, z, dz, temperature, edd, particle_radius, &
+        usol, planet_radius, press_temp_edd_profile, toa_pressure_maintenance, &
+        custom_optical_properties, err) result(state)
+      character(*), intent(in) :: species_names(:) !! Ordered species names, including hv and M.
+      integer, intent(in) :: nq !! Number of evolved particle and gas species.
+      integer, intent(in) :: ng !! Number of gases, including short-lived gases.
+      integer, intent(in) :: nsl !! Number of short-lived gases.
+      real(dp), intent(in) :: planet_mass !! Planet mass (g).
+      real(dp), intent(in) :: bottom_atmos, top_atmos !! Domain boundaries (cm).
+      real(dp), intent(in) :: trop_alt !! Tropopause altitude (cm).
+      real(dp), intent(in) :: z(:), dz(:) !! Layer centers and widths (cm), shape `(nz)`.
+      real(dp), intent(in) :: temperature(:) !! Layer temperatures (K), shape `(nz)`.
+      real(dp), intent(in) :: edd(:) !! Eddy diffusion (cm^2/s), shape `(nz)`.
+      real(dp), intent(in) :: particle_radius(:,:) !! Particle radii (cm), shape `(nq-ng+nsl,nz)`.
+      real(dp), intent(in) :: usol(:,:) !! Evolved species densities (molecules/cm^3), shape `(nq,nz)`.
+      real(dp), intent(in) :: planet_radius !! Planet radius (cm).
+      type(PressureTempEddProfile), intent(in) :: press_temp_edd_profile !! Prescribed profile and sync settings.
+      type(TOAPressureMaintenance), intent(in) :: toa_pressure_maintenance !! Model-top maintenance settings.
+      type(CustomOpticalProperties), intent(in) :: custom_optical_properties
+      character(:), allocatable, intent(out) :: err
+      type(EvoAtmosphereState) :: state
+    end function
 
     !~~ photochem_evoatmosphere_init.f90 ~~!
 
-    module subroutine AtmosphereState_allocate(self, dat, nz)
-      class(AtmosphereState), intent(inout) :: self
+    module subroutine AtmosphereCandidate_allocate(self, dat, nz)
+      class(AtmosphereCandidate), intent(inout) :: self
       type(PhotochemData), intent(in) :: dat
       integer, intent(in) :: nz
     end subroutine
 
     module subroutine finalize_atmosphere_state(dat, state, err)
       type(PhotochemData), intent(in) :: dat
-      type(AtmosphereState), intent(inout) :: state
+      type(AtmosphereCandidate), intent(inout) :: state
       character(:), allocatable, intent(out) :: err
     end subroutine
 
@@ -190,14 +336,48 @@ module photochem_evoatmosphere
       character(:), allocatable, intent(out) :: err
     end subroutine
 
+    !> Capture an independent snapshot of the initialized atmosphere.
+    !!
+    !! Copies the current primary atmospheric fields, profile configuration,
+    !! and compatibility metadata without preparing or modifying the model.
+    !! Existing profile mismatch and numerical trace densities are preserved.
+    !! The active integrator is unchanged. An uninitialized atmosphere returns
+    !! an error; derived properties and solver history are not captured.
+    module function model_state(self, err) result(state)
+      class(EvoAtmosphere), intent(in) :: self
+      character(:), allocatable, intent(out) :: err
+      type(EvoAtmosphereState) :: state !! Owned atmospheric snapshot; use only if `err` is unallocated.
+    end function
+
+    !> Initialize a compatible model from an independent atmospheric snapshot.
+    !!
+    !! Static construction must be complete and species ordering, species
+    !! counts, layer count, and planet mass must match. Derived properties are
+    !! regenerated using the saved radius. Current temperatures and eddy
+    !! diffusion are retained without synchronizing the prescribed profile.
+    !! Destination boundary conditions, callbacks, and general solver settings
+    !! remain in effect; normal preparation applies boundary and clipping rules.
+    !!
+    !! Validation and candidate-construction errors leave the model and stepper
+    !! unchanged. After candidate construction the stepper is destroyed. A
+    !! preparation error attempts to restore the previous atmosphere, but does
+    !! not restore solver history or external callback side effects. Failed
+    !! rollback leaves the atmosphere marked uninitialized. Successful restore
+    !! requires a new stepper before integration can resume.
+    module subroutine initialize_from_state(self, state, err)
+      class(EvoAtmosphere), intent(inout) :: self
+      type(EvoAtmosphereState), intent(in) :: state !! Snapshot from a compatible model.
+      character(:), allocatable, intent(out) :: err
+    end subroutine
+
     module subroutine copy_model_to_state(self, state)
       class(EvoAtmosphere), intent(in) :: self
-      type(AtmosphereState), intent(inout) :: state
+      type(AtmosphereCandidate), intent(inout) :: state
     end subroutine
 
     module subroutine copy_state_to_model(self, state)
       class(EvoAtmosphere), intent(inout) :: self
-      type(AtmosphereState), intent(in) :: state
+      type(AtmosphereCandidate), intent(in) :: state
     end subroutine
 
     !> Initialize atmosphere-dependent model state from altitude-based profiles.

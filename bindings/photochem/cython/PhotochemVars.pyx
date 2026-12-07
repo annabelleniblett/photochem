@@ -1,5 +1,10 @@
 cimport PhotochemVars_pxd as var_pxd
 
+# Obtain the boundary identifier from Fortran rather than duplicating its value.
+cdef int _pressure_bc
+var_pxd.photochem_pressure_bc_get(&_pressure_bc)
+PressureBC = _pressure_bc
+
 cdef class TOAPressureMaintenance:
   """Live configuration for optional robust-stepper TOA pressure maintenance.
 
@@ -185,6 +190,34 @@ cdef class PhotochemVars:
       var_pxd.photochemvars_nz_get(self._ptr, &nz)
       return nz
 
+  property lowerboundcond:
+    """ndarray[int], shape (nq,). Copy of lower-boundary type identifiers (read-only).
+
+    Entries follow ``dat.species_names[:dat.nq]``, including particles.
+    Compare with ``photochem.PressureBC`` to identify fixed partial pressures.
+    Use ``set_lower_bc`` to change boundary conditions.
+    """
+    def __get__(self):
+      cdef int dim1
+      var_pxd.photochemvars_lowerboundcond_get_size(self._ptr, &dim1)
+      cdef ndarray arr = np.empty(dim1, np.intc)
+      var_pxd.photochemvars_lowerboundcond_get(self._ptr, &dim1, <int *>arr.data)
+      return arr
+
+  property lower_fix_press:
+    """ndarray[float], shape (nq,). Copy of fixed lower-boundary pressures in dyn/cm^2 (read-only).
+
+    Entries follow ``dat.species_names[:dat.nq]`` and are meaningful only
+    where ``lowerboundcond == photochem.PressureBC``. Use ``set_lower_bc``
+    to change boundary conditions.
+    """
+    def __get__(self):
+      cdef int dim1
+      var_pxd.photochemvars_lower_fix_press_get_size(self._ptr, &dim1)
+      cdef ndarray arr = np.empty(dim1, np.double)
+      var_pxd.photochemvars_lower_fix_press_get(self._ptr, &dim1, <double *>arr.data)
+      return arr
+
   property top_atmos:
     """float. Altitude of the top of the model domain in cm."""
     def __get__(self):
@@ -214,6 +247,24 @@ cdef class PhotochemVars:
       if arr_.shape[0] != dim1 or arr_.shape[1] != dim2:
         raise PhotoException("particle_radius must have shape (np, nz).")
       var_pxd.photochemvars_particle_radius_set(self._ptr, &dim1, &dim2, <double *>arr_.data)
+
+  property surface_albedo:
+    """float. Surface albedo used by photochemical radiative transfer."""
+    def __get__(self):
+      cdef double val
+      var_pxd.photochemvars_surface_albedo_get(self._ptr, &val)
+      return val
+    def __set__(self, double val):
+      var_pxd.photochemvars_surface_albedo_set(self._ptr, &val)
+
+  property photon_scale_factor:
+    """float. Stellar photon-flux multiplier, independent of ``diurnal_fac``."""
+    def __get__(self):
+      cdef double val
+      var_pxd.photochemvars_photon_scale_factor_get(self._ptr, &val)
+      return val
+    def __set__(self, double val):
+      var_pxd.photochemvars_photon_scale_factor_set(self._ptr, &val)
 
   property diurnal_fac:
     """float. Factor multiplying photon flux in photolysis-rate calculations.
@@ -379,54 +430,6 @@ cdef class PhotochemVars:
       var_pxd.photochemvars_grav_get(self._ptr, &dim1, <double *>arr.data)
       return arr
       
-  property tauc:
-    """ndarray[float], shape (nz, nw). Custom layer optical depth."""
-    def __get__(self):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_tauc_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.empty((dim1, dim2), np.double, order="F")
-      var_pxd.photochemvars_tauc_get(self._ptr, &dim1, &dim2, <double *>arr.data)
-      return arr
-    def __set__(self, ndarray[double, ndim=2] arr_):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_tauc_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.asfortranarray(arr_)
-      if arr.shape[0] != dim1 or arr.shape[1] != dim2:
-        raise PhotoException("tauc must have shape (nz, nw).")
-      var_pxd.photochemvars_tauc_set(self._ptr, &dim1, &dim2, <double *>arr.data)  
-
-  property w0c:
-    """ndarray[float], shape (nz, nw). Custom single-scattering albedo."""
-    def __get__(self):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_w0c_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.empty((dim1, dim2), np.double, order="F")
-      var_pxd.photochemvars_w0c_get(self._ptr, &dim1, &dim2, <double *>arr.data)
-      return arr
-    def __set__(self, ndarray[double, ndim=2] arr_):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_w0c_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.asfortranarray(arr_)
-      if arr.shape[0] != dim1 or arr.shape[1] != dim2:
-        raise PhotoException("w0c must have shape (nz, nw).")
-      var_pxd.photochemvars_w0c_set(self._ptr, &dim1, &dim2, <double *>arr.data)  
-
-  property g0c:
-    """ndarray[float], shape (nz, nw). Custom scattering asymmetry parameter."""
-    def __get__(self):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_g0c_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.empty((dim1, dim2), np.double, order="F")
-      var_pxd.photochemvars_g0c_get(self._ptr, &dim1, &dim2, <double *>arr.data)
-      return arr
-    def __set__(self, ndarray[double, ndim=2] arr_):
-      cdef int dim1, dim2
-      var_pxd.photochemvars_g0c_get_size(self._ptr, &dim1, &dim2)
-      cdef ndarray arr = np.asfortranarray(arr_)
-      if arr.shape[0] != dim1 or arr.shape[1] != dim2:
-        raise PhotoException("g0c must have shape (nz, nw).")
-      var_pxd.photochemvars_g0c_set(self._ptr, &dim1, &dim2, <double *>arr.data)  
-
   property max_error_reinit_attempts:
     """int. Number of times to reinitialize CVODE when it returns
     a potentially recoverable error during [EvoAtmosphere.evolve][photochem.EvoAtmosphere.evolve].

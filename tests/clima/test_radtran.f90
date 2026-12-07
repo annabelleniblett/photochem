@@ -2,13 +2,16 @@
 program test
   implicit none
 
+  call test_linear_extrapolation()
   call test_Radtran()
+  call test_custom_optical_properties()
+  print *, "Radiative transfer and custom optical property checks passed."
 
 contains
 
   subroutine test_Radtran()
     use iso_fortran_env, only: output_unit
-    use clima, only: Radtran
+    use clima, only: Radtran, TAU_MODE_DZ
     use clima_types, only: AtmosphereFile, unpack_atmospherefile
     use clima_eqns, only: vertical_grid
     use clima_const, only: k_boltz, dp
@@ -89,7 +92,8 @@ contains
       dtau_dz = 0.0_dp
       w0 = 0.0_dp
       g0 = 0.0_dp
-      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp],[1.0_dp, 0.1_dp], dtau_dz, w0, g0, err)
+      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp],[1.0_dp, 0.1_dp], dtau_dz, w0, g0, &
+                                            TAU_MODE_DZ, err)
       if (allocated(err)) then
         print*,err
         stop 1
@@ -106,4 +110,202 @@ contains
 
   end subroutine
   
+  subroutine test_linear_extrapolation()
+    use clima, only: dp
+    use linear_interpolation_module, only: linear_interp_1d
+    type(linear_interp_1d) :: interpolator, uninitialized
+    real(dp) :: value, slope
+    integer :: status
+    call interpolator%initialize([1.0_dp, 2.0_dp], [2.0_dp, 4.0_dp], status)
+    if (status /= 0) error stop 'Interpolation initialization failed'
+    call interpolator%evaluate(0.0_dp, value, status)
+    if (status /= 0 .or. value /= 0.0_dp) error stop 'Default extrapolation changed'
+    call interpolator%evaluate(3.0_dp, value, status, constant_extrap=.false.)
+    if (status /= 0 .or. value /= 6.0_dp) error stop 'Explicit linear extrapolation failed'
+    call interpolator%evaluate(0.0_dp, value, status, constant_extrap=.true.)
+    if (status /= 0 .or. value /= 2.0_dp) error stop 'Lower constant extrapolation failed'
+    call interpolator%evaluate(3.0_dp, value, status, constant_extrap=.true.)
+    if (status /= 0 .or. value /= 4.0_dp) error stop 'Upper constant extrapolation failed'
+    call interpolator%evaluate(1.5_dp, value, status, constant_extrap=.true.)
+    if (status /= 0 .or. value /= 3.0_dp) error stop 'Interior interpolation changed'
+    call interpolator%evaluate(1.0_dp, value, status, constant_extrap=.true.)
+    if (status /= 0 .or. value /= 2.0_dp) error stop 'Lower endpoint interpolation failed'
+    call interpolator%evaluate(2.0_dp, value, status, constant_extrap=.true.)
+    if (status /= 0 .or. value /= 4.0_dp) error stop 'Upper endpoint interpolation failed'
+    call interpolator%evaluate_derivative(0.0_dp, slope, status)
+    if (status /= 0 .or. slope /= 2.0_dp) error stop 'Default extrapolation derivative changed'
+    call interpolator%evaluate_derivative(0.0_dp, slope, status, constant_extrap=.true.)
+    if (status /= 0 .or. slope /= 0.0_dp) error stop 'Lower constant extrapolation derivative is nonzero'
+    call interpolator%evaluate_derivative(3.0_dp, slope, status, constant_extrap=.true.)
+    if (status /= 0 .or. slope /= 0.0_dp) error stop 'Upper constant extrapolation derivative is nonzero'
+    call interpolator%evaluate_derivative(1.5_dp, slope, status, constant_extrap=.true.)
+    if (status /= 0 .or. slope /= 2.0_dp) error stop 'Interior interpolation derivative changed'
+    call uninitialized%evaluate(0.0_dp, value, status, constant_extrap=.true.)
+    if (status /= -1) error stop 'Uninitialized interpolation status changed'
+  end subroutine
+
+  subroutine check_error(err)
+    character(:), allocatable, intent(in) :: err
+    if (allocated(err)) then
+      print *, err
+      stop 1
+    endif
+  end subroutine
+
+  subroutine test_custom_optical_properties()
+    use clima, only: AdiabatClimate, Radtran, dp, TAU_MODE_DZ, TAU_MODE_DLOG10P
+    use clima_const, only: Rgas, k_boltz
+    use clima_test_paths, only: fixture_file, data_dir
+    type(AdiabatClimate) :: c
+    character(:), allocatable :: err
+    real(dp), allocatable :: mix(:,:), expected(:), tau(:), w(:), g(:)
+    real(dp) :: pressure(3), temperature(3), dtau(2,2), w0(2,2), g0(2,2), isr, olr
+    integer :: mode, i, j
+
+    ! Both prescriptions must produce the same optical depths and fluxes
+    ! when related by the hydrostatic layer-center conversion.
+    block
+      use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
+      integer, parameter :: nz = 4
+      type(Radtran) :: rad
+      real(dp) :: T(nz), P(nz), dz(nz)
+      real(dp), allocatable :: densities(:,:), pdensities(:,:), radii(:,:)
+      real(dp) :: dtau(2,2), w0(2,2), g0(2,2)
+      real(dp) :: height(nz), flux(nz+1), tau(nz), w(nz), g(nz), expected(nz)
+      rad = Radtran(fixture_file('settings_radtran.yaml'), fixture_file('sun.txt'), &
+                    2, 0.15_dp, nz, data_dir, err)
+      call check_error(err)
+      T = 250.0_dp
+      P = [1.0_dp, 0.1_dp, 0.01_dp, 0.001_dp]
+      dz = 1.0e5_dp
+      allocate(densities(nz,rad%ng), pdensities(nz,rad%np), radii(nz,rad%np))
+      do i = 1,rad%ng
+        densities(:,i) = P*1.0e6_dp/(k_boltz*T*rad%ng)
+      enddo
+      pdensities = 0.0_dp
+      radii = 1.0e-5_dp
+      dtau = 1.0e-7_dp
+      w0 = 0.5_dp
+      g0 = 0.3_dp
+      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [1.0_dp, 0.1_dp], dtau, w0, g0, &
+                                            tau_mode=TAU_MODE_DZ, err=err)
+      call check_error(err)
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, err=err)
+      call check_error(err)
+      flux = rad%f_total
+      call rad%op%custom_optical_properties(log10(P*1.0e6_dp), dz, 1, tau, w, g)
+      if (any(abs(tau - 1.0e-7_dp*dz) > 1.0e-12_dp)) error stop 'Incorrect per-cm optical depth'
+
+      dtau = 1.0e-7_dp*1.0e6_dp*log(10.0_dp)
+      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [1.0_dp, 0.1_dp], &
+                                            dtau, w0, g0, tau_mode=TAU_MODE_DLOG10P, err=err)
+      call check_error(err)
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, err=err)
+      if (.not.allocated(err)) error stop 'Missing scale height was accepted'
+      height = 1.0e6_dp
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, scale_height=height, err=err)
+      call check_error(err)
+      if (any(abs(rad%f_total - flux) > 1.0e-10_dp*max(1.0_dp, abs(flux)))) then
+        error stop 'Optical-depth modes give different fluxes'
+      endif
+      ! Check varying scale heights and both dimensionless properties.
+      height = [(1.0e6_dp + i*1.0e4_dp, i=1,nz)]
+      expected = dtau(1,1)*dz/(height*log(10.0_dp))
+      call rad%op%custom_optical_properties(log10(P*1.0e6_dp), dz, 1, tau, w, g, height)
+      if (any(abs(tau - expected) > 1.0e-12_dp)) error stop 'Incorrect per-decade optical depth'
+      if (any(abs(w - 0.5_dp) > 1.0e-12_dp)) error stop 'Incorrect custom albedo'
+      if (any(abs(g - 0.3_dp) > 1.0e-12_dp)) error stop 'Incorrect custom asymmetry'
+
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, scale_height=height(:nz-1), err=err)
+      if (.not.allocated(err)) error stop 'Wrong scale-height shape was accepted'
+      height(1) = 0.0_dp
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, scale_height=height, err=err)
+      if (.not.allocated(err)) error stop 'Zero scale height was accepted'
+      height(1) = ieee_value(1.0_dp, ieee_quiet_nan)
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, scale_height=height, err=err)
+      if (.not.allocated(err)) error stop 'Nonfinite scale height was accepted'
+      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [1.0_dp, 0.1_dp], &
+                                            dtau, w0, g0, tau_mode=-1, err=err)
+      if (.not.allocated(err)) error stop 'Invalid tau mode was accepted'
+
+      ! Sloped profiles must hold their endpoint values outside the pressure grid.
+      dtau(1,:) = 1.0e-6_dp
+      dtau(2,:) = 2.0e-7_dp
+      w0(1,:) = 0.8_dp
+      w0(2,:) = 0.2_dp
+      g0(1,:) = 0.6_dp
+      g0(2,:) = -0.2_dp
+      height = 1.0e6_dp
+      do mode = TAU_MODE_DZ,TAU_MODE_DLOG10P
+        call rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [10.0_dp, 1.0_dp], &
+                                              dtau, w0, g0, mode, err)
+        call check_error(err)
+        call rad%op%custom_optical_properties([2.0_dp, 0.5_dp, -1.0_dp, -2.0_dp], &
+                                             dz, 1, tau, w, g, height)
+        expected = [1.0e-6_dp, 6.0e-7_dp, 2.0e-7_dp, 2.0e-7_dp]*dz
+        if (mode == TAU_MODE_DLOG10P) expected = expected/(height*log(10.0_dp))
+        if (any(abs(tau-expected) > 1.0e-12_dp)) error stop 'Custom extinction extrapolation is not constant'
+        if (any(abs(w-[0.8_dp, 0.5_dp, 0.2_dp, 0.2_dp]) > 1.0e-12_dp)) then
+          error stop 'Custom albedo extrapolation is not constant'
+        endif
+        if (any(abs(g-[0.6_dp, 0.2_dp, -0.2_dp, -0.2_dp]) > 1.0e-12_dp)) then
+          error stop 'Custom asymmetry extrapolation is not constant'
+        endif
+      enddo
+
+      ! Switching back to per-cm mode must remove the scale-height requirement.
+      call rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [1.0_dp, 0.1_dp], &
+                                            dtau, w0, g0, tau_mode=TAU_MODE_DZ, err=err)
+      call check_error(err)
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, err=err)
+      call check_error(err)
+      call rad%unset_custom_optical_properties()
+      call rad%radiate(T(1), T, P, densities, dz, pdensities, radii, err=err)
+      call check_error(err)
+    end block
+
+    pressure = [1.0e6_dp, 1.0e3_dp, 1.0_dp]
+    temperature = [300.0_dp, 250.0_dp, 200.0_dp]
+    dtau = 0.01_dp
+    w0 = 0.5_dp
+    g0 = 0.3_dp
+    do mode = 1,2
+      c = AdiabatClimate(fixture_file('species.yaml'), fixture_file('settings_adiabat.yaml'), &
+                        fixture_file('sun.txt'), data_dir, double_radiative_grid=(mode == 2), err=err)
+      call check_error(err)
+      allocate(mix(3,c%sp%ng), expected(c%nz), tau(c%nz_r), w(c%nz_r), g(c%nz_r))
+      mix = 1.0_dp/c%sp%ng
+      call c%make_profile_dry(pressure, temperature, mix, err)
+      call check_error(err)
+      expected = 0.0_dp
+      do j = 1,c%sp%ng
+        expected = expected + c%f_i(:,j)*c%sp%g(j)%mass
+      enddo
+      expected = Rgas*c%T/(expected*c%gravity)
+      if (any(abs(c%scale_height/expected - 1.0_dp) > 1.0e-12_dp)) error stop 'Incorrect physical scale height'
+      call c%rad%set_custom_optical_properties([1.0_dp, 2.0_dp], [1.0e6_dp, 1.0_dp], &
+                                              dtau, w0, g0, tau_mode=TAU_MODE_DLOG10P, err=err)
+      call check_error(err)
+      ! Exercises TOA_fluxes forwarding of scale height and copying to the RT grid.
+      call c%TOA_fluxes_dry(pressure, temperature, mix, isr, olr, err)
+      call check_error(err)
+      if (mode == 1) then
+        if (any(c%scale_height_r /= c%scale_height)) error stop 'Incorrect single RT grid scale height'
+      else
+        do i = 1,c%nz
+          if (any(c%scale_height_r(2*i-1:2*i) /= c%scale_height(i))) error stop 'Incorrect doubled RT grid scale height'
+        enddo
+        if (any(c%scale_height_r(2*c%nz+1:) /= c%scale_height(c%nz))) error stop 'Incorrect ghost scale height'
+      endif
+      call c%rad%op%custom_optical_properties(log10(c%P_r), c%dz_r, 1, tau, w, g, c%scale_height_r)
+      if (mode == 2) then
+        do i = 1,c%nz
+          if (abs(sum(tau(2*i-1:2*i)) - 0.01_dp*c%dz(i)/(c%scale_height(i)*log(10.0_dp))) &
+              > 1.0e-12_dp) error stop 'Splitting a layer changed optical depth'
+        enddo
+      endif
+      deallocate(mix, expected, tau, w, g)
+    enddo
+  end subroutine
+
 end program

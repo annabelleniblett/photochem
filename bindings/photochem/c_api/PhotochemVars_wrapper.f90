@@ -11,6 +11,46 @@
     nz = var%nz
   end subroutine
 
+  subroutine photochem_pressure_bc_get(val) bind(c)
+    use photochem_enum, only: PressureBC
+    integer(c_int), intent(out) :: val
+    val = PressureBC
+  end subroutine
+
+  subroutine photochemvars_lowerboundcond_get_size(ptr, dim1) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    integer(c_int), intent(out) :: dim1
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    dim1 = size(var%lowerboundcond)
+  end subroutine
+
+  subroutine photochemvars_lowerboundcond_get(ptr, dim1, arr) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    integer(c_int), intent(in) :: dim1
+    integer(c_int), intent(out) :: arr(dim1)
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    arr = var%lowerboundcond
+  end subroutine
+
+  subroutine photochemvars_lower_fix_press_get_size(ptr, dim1) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    integer(c_int), intent(out) :: dim1
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    dim1 = size(var%lower_fix_press)
+  end subroutine
+
+  subroutine photochemvars_lower_fix_press_get(ptr, dim1, arr) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    integer(c_int), intent(in) :: dim1
+    real(c_double), intent(out) :: arr(dim1)
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    arr = var%lower_fix_press
+  end subroutine
+
   subroutine photochemvars_top_atmos_get(ptr, val) bind(c)
     type(c_ptr), value, intent(in) :: ptr
     real(c_double), intent(out) :: val
@@ -52,6 +92,38 @@
     type(PhotochemVars), pointer :: var
     call c_f_pointer(ptr, var)
     var%particle_radius = arr
+  end subroutine
+
+  subroutine photochemvars_surface_albedo_get(ptr, val) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    real(c_double), intent(out) :: val
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    val = var%surface_albedo
+  end subroutine
+
+  subroutine photochemvars_surface_albedo_set(ptr, val) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    real(c_double), intent(in) :: val
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    var%surface_albedo = val
+  end subroutine
+
+  subroutine photochemvars_photon_scale_factor_get(ptr, val) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    real(c_double), intent(out) :: val
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    val = var%photon_scale_factor
+  end subroutine
+
+  subroutine photochemvars_photon_scale_factor_set(ptr, val) bind(c)
+    type(c_ptr), value, intent(in) :: ptr
+    real(c_double), intent(in) :: val
+    type(PhotochemVars), pointer :: var
+    call c_f_pointer(ptr, var)
+    var%photon_scale_factor = val
   end subroutine
 
   subroutine photochemvars_diurnal_fac_get(ptr, val) bind(c)
@@ -253,87 +325,6 @@
     type(PhotochemVars), pointer :: var
     call c_f_pointer(ptr, var)
     dz = var%dz
-  end subroutine
-  
-  subroutine photochemvars_tauc_get_size(ptr, dim1, dim2) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(out) :: dim1, dim2
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    dim1 = size(var%tauc,1)
-    dim2 = size(var%tauc,2)
-  end subroutine
-  
-  subroutine photochemvars_tauc_get(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(out) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    val = var%tauc
-  end subroutine
-  
-  subroutine photochemvars_tauc_set(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(in) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    var%tauc = val
-  end subroutine
-  
-  subroutine photochemvars_w0c_get_size(ptr, dim1, dim2) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(out) :: dim1, dim2
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    dim1 = size(var%w0c,1)
-    dim2 = size(var%w0c,2)
-  end subroutine
-  
-  subroutine photochemvars_w0c_get(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(out) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    val = var%w0c
-  end subroutine
-  
-  subroutine photochemvars_w0c_set(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(in) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    var%w0c = val
-  end subroutine
-
-  subroutine photochemvars_g0c_get_size(ptr, dim1, dim2) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(out) :: dim1, dim2
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    dim1 = size(var%g0c,1)
-    dim2 = size(var%g0c,2)
-  end subroutine
-  
-  subroutine photochemvars_g0c_get(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(out) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    val = var%g0c
-  end subroutine
-  
-  subroutine photochemvars_g0c_set(ptr, dim1, dim2, val) bind(c)
-    type(c_ptr), value, intent(in) :: ptr
-    integer(c_int), intent(in) :: dim1, dim2
-    real(c_double), intent(in) :: val(dim1, dim2)
-    type(PhotochemVars), pointer :: var
-    call c_f_pointer(ptr, var)
-    var%g0c = val
   end subroutine
 
   subroutine photochemvars_max_error_reinit_attempts_get(ptr, val) bind(c)

@@ -17,8 +17,8 @@ submodule(photochem_evoatmosphere) photochem_evoatmosphere_init
 
 contains
 
-  module subroutine AtmosphereState_allocate(self, dat, nz)
-    class(AtmosphereState), intent(inout) :: self
+  module subroutine AtmosphereCandidate_allocate(self, dat, nz)
+    class(AtmosphereCandidate), intent(inout) :: self
     type(PhotochemData), intent(in) :: dat
     integer, intent(in) :: nz
     integer :: i
@@ -94,7 +94,7 @@ contains
     character(len=*), intent(in) :: atmosphere_txt
     character(:), allocatable, intent(out) :: err
 
-    type(AtmosphereState) :: state, previous_state
+    type(AtmosphereCandidate) :: state, previous_state
     logical :: was_initialized
 
     was_initialized = self%atmosphere_initialized
@@ -153,7 +153,7 @@ contains
     real(dp), intent(in) :: particle_radius(:,:)
     character(:), allocatable, intent(out) :: err
 
-    type(AtmosphereState) :: state, previous_state
+    type(AtmosphereCandidate) :: state, previous_state
     real(dp), allocatable :: mix_(:,:)
     logical :: was_initialized
 
@@ -220,13 +220,152 @@ contains
 
   end subroutine
 
+  module function model_state(self, err) result(state)
+    class(EvoAtmosphere), intent(in) :: self
+    character(:), allocatable, intent(out) :: err
+    type(EvoAtmosphereState) :: state
+
+    call self%require_atmosphere_initialized('model_state', err)
+    if (allocated(err)) return
+
+    state%species_names = self%dat%species_names
+    state%nq = self%dat%nq
+    state%ng = self%dat%ng
+    state%nsl = self%dat%nsl
+    state%planet_mass = self%dat%planet_mass
+
+    state%bottom_atmos = self%var%bottom_atmos
+    state%top_atmos = self%var%top_atmos
+    state%trop_alt = self%var%trop_alt
+    state%z = self%var%z
+    state%dz = self%var%dz
+    state%temperature = self%var%temperature
+    state%edd = self%var%edd
+    state%particle_radius = self%var%particle_radius
+    state%usol = self%wrk%usol
+    state%planet_radius = self%dat%planet_radius
+
+    state%press_temp_edd_profile = self%var%press_temp_edd_profile
+    state%toa_pressure_maintenance = self%var%toa_pressure_maintenance
+    state%custom_optical_properties = self%var%custom_optical_properties
+
+  end function
+
+  module subroutine initialize_from_state(self, state, err)
+    use photochem_eqns, only: gravity
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    class(EvoAtmosphere), intent(inout) :: self
+    type(EvoAtmosphereState), intent(in) :: state
+    character(:), allocatable, intent(out) :: err
+
+    type(AtmosphereCandidate) :: candidate, previous_state
+    real(dp) :: previous_radius
+    logical :: was_initialized
+    character(:), allocatable :: original_err, rollback_err
+
+    if (.not.allocated(self%dat) .or. .not.allocated(self%var) .or. &
+        .not.allocated(self%wrk)) then
+      err = 'initialize_from_state requires a statically constructed EvoAtmosphere.'
+      return
+    endif
+    call validate_model_state(self, state, err)
+    if (allocated(err)) return
+
+    call candidate%allocate(self%dat, self%var%nz)
+    candidate%bottom_atmos = state%bottom_atmos
+    candidate%top_atmos = state%top_atmos
+    candidate%trop_alt = state%trop_alt
+    candidate%z = state%z
+    candidate%dz = state%dz
+    candidate%temperature = state%temperature
+    candidate%edd = state%edd
+    candidate%particle_radius = state%particle_radius
+    candidate%usol = state%usol
+    candidate%press_temp_edd_profile = state%press_temp_edd_profile
+    candidate%toa_pressure_maintenance = state%toa_pressure_maintenance
+    candidate%custom_optical_properties = state%custom_optical_properties
+    call gravity(state%planet_radius, self%dat%planet_mass, candidate%z, candidate%grav)
+    if (.not.all(ieee_is_finite(candidate%grav)) .or. any(candidate%grav <= 0.0_dp)) then
+      err = 'Atmospheric state geometry produced invalid gravity.'
+      return
+    endif
+    call finalize_atmosphere_state(self%dat, candidate, err)
+    if (allocated(err)) return
+
+    was_initialized = self%atmosphere_initialized
+    previous_radius = self%dat%planet_radius
+    if (was_initialized) call previous_state%allocate(self%dat, self%var%nz)
+    call copy_model_to_state(self, previous_state)
+
+    call self%destroy_stepper(err)
+    if (allocated(err)) return
+
+    self%dat%planet_radius = state%planet_radius
+    call copy_state_to_model(self, candidate)
+    call self%prep_atmosphere_unchecked(candidate%usol, KeepCurrentProfile, err)
+    if (allocated(err)) then
+      original_err = err
+      self%dat%planet_radius = previous_radius
+      if (was_initialized) then
+        call copy_state_to_model(self, previous_state)
+        call self%prep_atmosphere_unchecked(previous_state%usol, KeepCurrentProfile, rollback_err)
+        self%atmosphere_initialized = .not.allocated(rollback_err)
+        if (allocated(rollback_err)) err = original_err//' Rollback failed: '//rollback_err
+      else
+        self%var%press_temp_edd_profile = previous_state%press_temp_edd_profile
+        self%var%toa_pressure_maintenance = previous_state%toa_pressure_maintenance
+        self%var%custom_optical_properties = previous_state%custom_optical_properties
+        self%atmosphere_initialized = .false.
+      endif
+      return
+    endif
+
+    self%atmosphere_initialized = .true.
+
+  end subroutine
+
+  subroutine validate_model_state(self, state, err)
+    class(EvoAtmosphere), intent(in) :: self
+    type(EvoAtmosphereState), intent(in) :: state
+    character(:), allocatable, intent(out) :: err
+
+    call validate_atmosphere_state(state, err)
+    if (allocated(err)) return
+
+    if (size(state%species_names) /= size(self%dat%species_names)) then
+      err = 'Atmospheric state species count does not match the destination.'
+      return
+    endif
+    if (any(state%species_names /= self%dat%species_names) .or. &
+        state%nq /= self%dat%nq .or. state%ng /= self%dat%ng .or. state%nsl /= self%dat%nsl) then
+      err = 'Atmospheric state species ordering or partition does not match the destination.'
+      return
+    endif
+    if (state%planet_mass /= self%dat%planet_mass) then
+      err = 'Atmospheric state planet mass does not match the destination.'
+      return
+    endif
+    if (size(state%z) /= self%var%nz) then
+      err = 'Atmospheric state layer count does not match the destination.'
+      return
+    endif
+    if (state%press_temp_edd_profile%enabled) then
+      if ((state%press_temp_edd_profile%trop_p > 0.0_dp) .neqv. self%dat%gas_rainout) then
+        err = 'Atmospheric state tropopause pressure is incompatible with destination rainout settings.'
+        return
+      endif
+    endif
+
+  end subroutine
+
   module subroutine copy_model_to_state(self, state)
     class(EvoAtmosphere), intent(in) :: self
-    type(AtmosphereState), intent(inout) :: state
+    type(AtmosphereCandidate), intent(inout) :: state
 
     ! Always preserve valid persistent settings
     state%press_temp_edd_profile = self%var%press_temp_edd_profile
     state%toa_pressure_maintenance = self%var%toa_pressure_maintenance
+    state%custom_optical_properties = self%var%custom_optical_properties
 
     if (.not. self%atmosphere_initialized) return
 
@@ -251,10 +390,11 @@ contains
 
   module subroutine copy_state_to_model(self, state)
     class(EvoAtmosphere), intent(inout) :: self
-    type(AtmosphereState), intent(in) :: state
+    type(AtmosphereCandidate), intent(in) :: state
 
     self%var%press_temp_edd_profile = state%press_temp_edd_profile
     self%var%toa_pressure_maintenance = state%toa_pressure_maintenance
+    self%var%custom_optical_properties = state%custom_optical_properties
 
     self%var%bottom_atmos = state%bottom_atmos
     self%var%top_atmos = state%top_atmos
@@ -291,7 +431,7 @@ contains
     real(dp), optional, intent(in) :: target_pressure
     character(:), allocatable, intent(out) :: err
 
-    type(AtmosphereState) :: state, previous_state
+    type(AtmosphereCandidate) :: state, previous_state
     real(dp), allocatable :: mix_(:,:)
     logical :: was_initialized
     logical :: persistent_
@@ -1068,7 +1208,7 @@ contains
     real(dp), intent(in) :: z(:), temperature(:), edd(:)
     real(dp), intent(in) :: surface_pressure
     real(dp), intent(in) :: mix(:,:), particle_radius(:,:)
-    type(AtmosphereState), intent(inout) :: state
+    type(AtmosphereCandidate), intent(inout) :: state
     character(:), allocatable, intent(out) :: err
 
     real(dp), parameter :: mixing_ratio_floor = 1.0e-40_dp
@@ -1221,7 +1361,7 @@ contains
     real(dp), intent(in) :: profile_pressure(:), temperature(:), edd(:)
     real(dp), intent(in) :: mix(:,:), particle_radius(:,:)
     real(dp), optional, intent(in) :: trop_p
-    type(AtmosphereState), intent(inout) :: state
+    type(AtmosphereCandidate), intent(inout) :: state
     character(:), allocatable, intent(out) :: err
 
     real(dp), allocatable :: z(:), profile_mubar(:)
@@ -1360,7 +1500,7 @@ contains
     type(PhotochemData), intent(in) :: dat
     character(len=*), intent(in) :: atmosphere_txt
     real(dp), intent(in) :: trop_alt_default
-    type(AtmosphereState), intent(inout) :: state
+    type(AtmosphereCandidate), intent(inout) :: state
     character(:), allocatable, intent(out) :: err
     type(AtmosphereFileProfile) :: profile
     integer :: i
@@ -1507,7 +1647,7 @@ contains
     use photochem_vars, only: refresh_temperature_dependent_vars, &
                               interp2particlexsdata
     type(PhotochemData), intent(in) :: dat
-    type(AtmosphereState), intent(inout) :: state
+    type(AtmosphereCandidate), intent(inout) :: state
     character(:), allocatable, intent(out) :: err
 
     call interp2particlexsdata(dat, state%particle_radius, state%particle_xs, err)

@@ -2,13 +2,14 @@
 
 import tempfile
 import copy
+import gc
 from pathlib import Path
 
 import numpy as np
 
 import photochem
 from photochem import clima, equilibrate
-from photochem import EvoAtmosphere, PhotoException, zahnle_earth
+from photochem import EvoAtmosphere, EvoAtmosphereState, PhotoException, zahnle_earth
 from photochem.utils import stars
 
 TEST_DIR = Path(__file__).resolve().parent
@@ -94,6 +95,41 @@ def test_exposed_photochem_state():
     """Useful prepared-state diagnostics are available through Python."""
     pc = _make_file_atmosphere()
 
+    formation = pc.dat.particle_formation_method
+    gas_phase = pc.dat.particle_gas_phase
+    assert formation.shape == (pc.dat.np,)
+    assert np.issubdtype(formation.dtype, np.integer)
+    assert len(gas_phase) == pc.dat.np
+    assert np.all(np.isin(formation, [photochem.CondensingParticle,
+                                    photochem.ReactionParticle]))
+    for method, gas in zip(formation, gas_phase):
+        if method == photochem.CondensingParticle:
+            assert gas in pc.dat.species_names[pc.dat.np:pc.dat.nsp]
+        else:
+            assert gas == ""
+    water = pc.dat.species_names.index("H2Oaer")
+    assert formation[water] == photochem.CondensingParticle
+    assert gas_phase[water] == "H2O"
+    optics = pc.dat.particle_optical_prop
+    assert len(optics) == pc.dat.np
+    haze = pc.dat.species_names.index("HCaer1")
+    assert optics[haze] == "khare1984"
+    optics[haze] = "none"
+    assert pc.dat.particle_optical_prop[haze] == "khare1984"
+    try:
+        pc.dat.particle_optical_prop = optics
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError('Particle optical metadata must be read-only')
+
+    for name, value in [("surface_albedo", 0.3), ("photon_scale_factor", 0.8)]:
+        original = getattr(pc.var, name)
+        assert np.isfinite(original)
+        setattr(pc.var, name, value)
+        assert getattr(pc.var, name) == value
+        setattr(pc.var, name, original)
+
     assert pc.dat.gas_rainout
     assert pc.var.rainfall_rate == 1.0
     assert pc.var.dz.shape == (pc.var.nz,)
@@ -124,6 +160,10 @@ def test_exposed_photochem_state():
         fixture_file("sun.txt"),
         data_dir=str(DATA_DIR),
     )
+    assert no_particles.dat.particle_formation_method.shape == (0,)
+    assert np.issubdtype(no_particles.dat.particle_formation_method.dtype, np.integer)
+    assert no_particles.dat.particle_gas_phase == []
+    assert no_particles.dat.particle_optical_prop == []
     z = np.array([0.0, 5.0e6, 1.0e7])
     no_particles.initialize_atmosphere_z(
         z,
@@ -171,6 +211,200 @@ def _make_file_atmosphere():
     )
     pc.var.verbose = 0
     return pc
+
+
+def _assert_state_dict_equal(left, right):
+    assert left.keys() == right.keys()
+    for key in left:
+        assert isinstance(right[key], np.ndarray), key
+        assert left[key].shape == right[key].shape, key
+        np.testing.assert_array_equal(left[key], right[key], err_msg=key)
+
+
+def _expect_state_error(function, *args, **kwargs):
+    try:
+        function(*args, **kwargs)
+    except PhotoException as exc:
+        return str(exc)
+    raise AssertionError('Invalid atmospheric state operation was accepted')
+
+
+def test_model_state_round_trips():
+    """Snapshots survive model destruction and NumPy/HDF5 round trips."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for particles in (False, True):
+            mechanism = str(DATA_DIR / 'reaction_mechanisms/zahnle_earth.yaml') if particles else fixture_file('no_particle_test.yaml')
+            for mode in (-1, 0, 1):
+                pc = EvoAtmosphere(
+                    mechanism, fixture_file('test_settings_minimal.yaml'),
+                    fixture_file('sun.txt'), fixture_file('atmosphere.txt'), data_dir=str(DATA_DIR),
+                )
+                if mode >= 0:
+                    pressure = np.array([2 * pc.wrk.surface_pressure * 1e6, 0.5 * pc.wrk.pressure_hydro[-1]])
+                    pc.set_press_temp_edd_profile(
+                        pressure, np.array([300., 180.]), np.array([3e7, 4e5]),
+                        mode=mode, maintain_toa_pressure=mode == 0, target_pressure=0.2,
+                    )
+                state = pc.model_state()
+                original = state.to_dict()
+                assert all(isinstance(value, np.ndarray) for value in original.values())
+                assert original['species_names'].dtype == np.dtype('S20')
+                np.testing.assert_array_equal(original['species_names'], np.array(pc.dat.species_names, dtype='S20'))
+                assert original['usol'].shape == (pc.dat.nq, pc.var.nz)
+                assert original['particle_radius'].shape == (pc.dat.np, pc.var.nz)
+                assert original['ng'] == pc.dat.ng
+                assert original['nsl'] == pc.dat.nsl
+                np.testing.assert_array_equal(original['usol'], pc.wrk.usol)
+                inputs = {key: value.copy() for key, value in original.items()}
+                inputs['temperature'] *= 1.001
+                inputs['edd'] *= 1.002
+                inputs['particle_radius'] *= 1.1
+                inputs['usol'][-1, 1] = -1e-40
+                inputs['profile_temperature_tol'] = np.array(0.004)
+                inputs['profile_edd_tol'] = np.array(0.03)
+                inputs['profile_extreme_factor'] = np.array(9.)
+                if mode >= 0:
+                    inputs['profile_hydro_pressure'] = np.array(0, dtype=np.int32)
+                    inputs['toa_target_pressure'] = np.array(0.25)
+                    inputs['toa_pressure_factor'] = np.array(2.)
+                    inputs['toa_extreme_pressure_factor'] = np.array(8.)
+                if mode < 0:
+                    # Preserve allocated-empty separately from unallocated arrays.
+                    inputs['profile_pressure_allocated'] = np.array(1, dtype=np.int32)
+                constructed = EvoAtmosphereState.from_dict(inputs)
+                expected = {key: value.copy() for key, value in inputs.items()}
+                inputs['temperature'] += 10.
+                inputs['species_names'][0] = b'changed'
+                inputs['profile_temperature'] += 10.
+                _assert_state_dict_equal(constructed.to_dict(), expected)
+                _assert_state_dict_equal(state.to_dict(), original)
+                pc.initialize_from_state(constructed)
+                np.testing.assert_array_equal(pc.var.temperature, expected['temperature'])
+                _assert_state_dict_equal(state.to_dict(), original)
+                del pc
+                gc.collect()
+                _assert_state_dict_equal(constructed.to_dict(), expected)
+
+                filename = Path(tmp) / 'atmosphere.h5'
+                constructed.save_to_h5(filename)
+                loaded = EvoAtmosphereState(filename)
+                _assert_state_dict_equal(loaded.to_dict(), expected)
+                loaded.initialize_from_h5(filename)
+                _assert_state_dict_equal(loaded.to_dict(), expected)
+                _expect_state_error(loaded.initialize_from_h5, Path(tmp) / 'missing.h5')
+                _assert_state_dict_equal(loaded.to_dict(), expected)
+                np.savez(Path(tmp) / 'arrays.npz', **expected)
+                with np.load(Path(tmp) / 'arrays.npz', allow_pickle=False) as archive:
+                    imported = EvoAtmosphereState.from_dict(dict(archive))
+                _assert_state_dict_equal(imported.to_dict(), expected)
+                # C-order arrays must be converted before crossing the Fortran ABI.
+                c_order = {key: np.array(value, order='C', copy=True) for key, value in expected.items()}
+                imported = EvoAtmosphereState.from_dict(c_order)
+                _assert_state_dict_equal(imported.to_dict(), expected)
+
+                destination = EvoAtmosphere(
+                    mechanism, fixture_file('test_settings_minimal.yaml'),
+                    fixture_file('sun.txt'), data_dir=str(DATA_DIR),
+                )
+                _expect_state_error(destination.model_state)
+                destination.var.max_resync_failures = 7
+                destination.initialize_from_state(imported)
+                assert destination.atmosphere_initialized
+                assert destination.var.max_resync_failures == 7
+                _assert_state_dict_equal(destination.model_state().to_dict(), expected)
+                profile = destination.var.press_temp_edd_profile
+                assert profile.temperature_tol == 0.004
+                assert profile.edd_tol == 0.03
+                assert profile.extreme_factor == 9.
+                if mode >= 0:
+                    assert profile.mode == mode
+                    assert profile.hydro_pressure is False
+                    assert destination.var.toa_pressure_maintenance.target_pressure == 0.25
+                    assert destination.var.toa_pressure_maintenance.pressure_factor == 2.
+                    assert destination.var.toa_pressure_maintenance.extreme_pressure_factor == 8.
+                # Deliberately changing the destination cannot change the state.
+                replacement = {key: value.copy() for key, value in expected.items()}
+                replacement['temperature'] += 1.
+                destination.initialize_from_state(EvoAtmosphereState.from_dict(replacement))
+                _assert_state_dict_equal(imported.to_dict(), expected)
+                if mode < 0:
+                    destination.initialize_stepper(destination.wrk.usol)
+                    captured = destination.model_state()
+                    destination.step()
+                    destination.initialize_from_state(captured)
+                    _expect_state_error(destination.step)
+                    destination.initialize_stepper(destination.wrk.usol)
+                    assert destination.step() > 0.
+
+
+def test_model_state_errors():
+    """Malformed dictionaries fail before unsafe array access or model mutation."""
+    pc = _make_file_atmosphere()
+    state = pc.model_state()
+    original = state.to_dict()
+    cases = []
+    missing = copy.deepcopy(original)
+    del missing['temperature']
+    cases.append(missing)
+    unknown = copy.deepcopy(original)
+    unknown['unknown'] = np.array(1)
+    cases.append(unknown)
+    for key, value in (
+        ('schema_version', np.array(99)),
+        ('schema_version', np.array(1, dtype=np.int32)),
+        ('schema_version', np.array(1.0)),
+        ('nq', np.array(-1)),
+        ('nq', np.array(2**63 - 1, dtype=np.int64)),
+        ('planet_mass', np.array(np.nan)),
+        ('profile_enabled', np.array(2)),
+        ('optics_enabled', np.array(2)),
+        ('optics_tau_mode', np.array(0)),
+        ('temperature', original['temperature'][:-1]),
+        ('temperature', np.array([1.])),
+        ('temperature', np.full_like(original['temperature'], -1.)),
+        ('usol', original['usol'].T.copy()),
+        ('temperature', original['temperature'].tolist()),
+        ('planet_mass', np.array([1.])),
+        ('profile_pressure_allocated', np.array(2)),
+    ):
+        invalid = copy.deepcopy(original)
+        invalid[key] = value
+        cases.append(invalid)
+    for first_name in ('x' * 21, 'invalid\x00name'):
+        invalid = copy.deepcopy(original)
+        invalid['species_names'] = original['species_names'].astype('U30')
+        invalid['species_names'][0] = first_name
+        cases.append(invalid)
+    invalid = copy.deepcopy(original)
+    invalid['species_names'][1] = invalid['species_names'][0]
+    cases.append(invalid)
+    for invalid in cases:
+        _expect_state_error(EvoAtmosphereState.from_dict, invalid)
+    _expect_state_error(EvoAtmosphereState.from_dict, None)
+    empty = EvoAtmosphereState.__new__(EvoAtmosphereState)
+    _expect_state_error(empty.to_dict)
+    _expect_state_error(pc.initialize_from_state, empty)
+    _expect_state_error(state.save_to_h5, 'invalid\x00filename')
+    _assert_state_dict_equal(state.to_dict(), original)
+    incompatible = copy.deepcopy(original)
+    incompatible['planet_mass'] *= 1.01
+    other = EvoAtmosphereState.from_dict(incompatible)
+    _expect_state_error(pc.initialize_from_state, other)
+    _assert_state_dict_equal(pc.model_state().to_dict(), original)
+
+
+def test_model_state_short_lived_species():
+    """Dictionary import preserves the evolved/short-lived species partition."""
+    pc = EvoAtmosphere(
+        str(DATA_DIR / 'reaction_mechanisms/zahnle_earth.yaml'),
+        fixture_file('test_settings_short_lived.yaml'), fixture_file('sun.txt'),
+        fixture_file('atmosphere.txt'), data_dir=str(DATA_DIR),
+    )
+    arrays = pc.model_state().to_dict()
+    assert arrays['nsl'] == 2
+    state = EvoAtmosphereState.from_dict(arrays)
+    pc.initialize_from_state(state)
+    _assert_state_dict_equal(pc.model_state().to_dict(), arrays)
 
 
 def test_evolve_uses_fixed_grid():
@@ -612,207 +846,179 @@ def test_gas_giant_shared_limits_and_state_restore():
     assert not converged
     assert pc.wrk.nsteps_total == 1
 
-    state = pc.model_state_to_dict()
-    assert state['max_resync_failures'] == pc.var.max_resync_failures
-    assert state['press_temp_edd_profile']['hydro_pressure'] is False
+    from photochem.extensions import EvoAtmosphereGasGiant, GasGiantState
+
+    state = pc.model_state()
+    assert isinstance(state, GasGiantState)
+    saved = state.to_dict()
     pc.var.max_resync_failures = 4
-    pc.initialize_from_dict(state)
-    assert pc.var.max_resync_failures == state['max_resync_failures']
+    pc.initialize_from_state(GasGiantState.from_dict(saved))
+    assert pc.var.max_resync_failures == 4  # General settings belong to the destination.
     assert not pc.wrk.robust_stepper_initialized
-    assert pc.var.press_temp_edd_profile.hydro_pressure is False
     assert pc.var.press_temp_edd_profile.mode == 0
+    assert pc.var.press_temp_edd_profile.hydro_pressure is False
     assert pc.var.press_temp_edd_profile.temperature_tol == 0.008
     assert pc.var.press_temp_edd_profile.edd_tol == 0.025
     assert pc.var.press_temp_edd_profile.extreme_factor == 12.0
-    assert np.array_equal(pc.gdat.T_clima_grid, state['T_clima_grid'])
-    assert np.array_equal(pc.gdat.Kzz_clima_grid, state['Kzz_clima_grid'])
+    _assert_state_dict_equal(pc.model_state().photochem.to_dict(), saved['photochem'])
+    # The deprecated wrapper retains its original keyword argument.
+    pc.initialize_from_dict(out=pc.model_state_to_dict())
+    _assert_state_dict_equal(pc.model_state().photochem.to_dict(), saved['photochem'])
 
-    for missing_key in ('T_clima_grid', 'Kzz_clima_grid',
-                        'toa_pressure_target', 'press_temp_edd_profile', 'max_resync_failures',
-                        'species_names', 'particle_radius', 'maintain_toa_pressure'):
-        incomplete_state = state.copy()
-        incomplete_state.pop(missing_key)
-        temperature_before = pc.var.temperature.copy()
-        try:
-            pc.initialize_from_dict(incomplete_state)
-        except KeyError as exc:
-            assert exc.args == (missing_key,)
-        else:
-            raise AssertionError(f'Missing {missing_key} was accepted')
-        assert pc.var.press_temp_edd_profile.mode == 0
-        assert np.array_equal(pc.var.temperature, temperature_before)
-        pc.initialize_from_dict(state)
-
-    for missing_key in ('pressure', 'temperature', 'edd', 'trop_p',
-                        'mode', 'hydro_pressure', 'temperature_tol', 'edd_tol', 'extreme_factor'):
-        incomplete_state = state.copy()
-        incomplete_state['press_temp_edd_profile'] = state['press_temp_edd_profile'].copy()
-        incomplete_state['press_temp_edd_profile'].pop(missing_key)
-        temperature_before = pc.var.temperature.copy()
-        try:
-            pc.initialize_from_dict(incomplete_state)
-        except KeyError as exc:
-            assert exc.args == (missing_key,)
-        else:
-            raise AssertionError(f'Missing profile {missing_key} was accepted')
-        assert pc.var.press_temp_edd_profile.mode == 0
-        assert np.array_equal(pc.var.temperature, temperature_before)
-        pc.initialize_from_dict(state)
-    invalid_state = state.copy()
-    invalid_state['press_temp_edd_profile'] = state['press_temp_edd_profile'].copy()
-    invalid_state['press_temp_edd_profile']['temperature_tol'] = np.nan
-    try:
-        pc.initialize_from_dict(invalid_state)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError('A non-finite profile tolerance was accepted')
-    assert pc.var.press_temp_edd_profile.mode == 0
-    maintenance = pc.var.toa_pressure_maintenance
-    assert maintenance.enabled
-    assert np.isclose(maintenance.target_pressure, custom_target)
-    assert maintenance.pressure_factor == 3.0
-    assert maintenance.extreme_pressure_factor == 10.0
-    assert pc.var.max_resync_failures == 2
-
-    # Saved and restored metadata must own their arrays independently.
+    # State, dictionary exports, and restored model own their metadata.
     for key in ('P_clima_grid', 'T_clima_grid', 'Kzz_clima_grid',
                 'P_desired', 'T_desired', 'Kzz_desired'):
-        assert not np.shares_memory(getattr(pc.gdat, key), state[key])
-        another_state = pc.model_state_to_dict()
-        assert not np.shares_memory(getattr(pc.gdat, key), another_state[key])
+        assert not np.shares_memory(getattr(pc.gdat, key), state.gas_giant[key])
+        assert not np.shares_memory(state.gas_giant[key], saved['gas_giant'][key])
+        assert np.array_equal(getattr(pc.gdat, key), saved['gas_giant'][key])
 
-    # Restore into a fresh object, including disabled TOA maintenance.
-    from photochem.extensions.gasgiants import EvoAtmosphereGasGiant
+    # Fresh-object restoration preserves the actual boundary prescription,
+    # including Moses gases, and disabled TOA maintenance.
     pc.var.toa_pressure_maintenance.enabled = False
-    state = pc.model_state_to_dict()
+    state = pc.model_state()
     fresh = EvoAtmosphereGasGiant(
         fixture_file("no_particle_test.yaml"), fixture_file("sun.txt"),
         5.972e27, 6.371e8, nz=20, data_dir=str(DATA_DIR),
     )
-    assert not fresh.atmosphere_initialized
-    fresh.initialize_from_dict(state)
-    assert fresh.atmosphere_initialized
-    assert not fresh.wrk.robust_stepper_initialized
+    fresh.gdat.verbose = False
+    fresh.initialize_from_state(state)
     assert not fresh.var.toa_pressure_maintenance.enabled
     assert fresh.var.toa_pressure_maintenance.target_pressure == custom_target
-    assert np.allclose(fresh.wrk.usol, pc.wrk.usol)
-    assert fresh.var.top_atmos == state['top_atmos']
-    assert np.allclose(fresh.var.temperature, pc.var.temperature)
-    assert np.allclose(fresh.var.edd, pc.var.edd)
+    assert np.array_equal(fresh.var.lowerboundcond, pc.var.lowerboundcond)
+    mask = state.gas_giant['fixed_pressure']
+    assert np.array_equal(fresh.var.lower_fix_press[mask], pc.var.lower_fix_press[mask])
+    _assert_state_dict_equal(fresh.model_state().photochem.to_dict(), state.photochem.to_dict())
+    for key, values in pc.return_atmosphere_climate_grid().items():
+        np.testing.assert_allclose(fresh.return_atmosphere_climate_grid()[key], values)
 
-    # Predictable invalid inputs must not destroy an existing robust stepper.
+    # Invalid snapshots must not modify the atmosphere, metadata, or stepper.
     fresh.initialize_robust_stepper(fresh.wrk.usol)
-    usol_before = fresh.wrk.usol.copy()
-    temperature_before = fresh.var.temperature.copy()
-    invalid_values = {
-        'temperature': state['temperature'][:-1],
-        'edd': np.full(20, np.nan),
-        'usol': state['usol'][:, :-1],
-        'particle_radius': np.ones((1, 20)),
-        'P_i_surf': np.zeros_like(state['P_i_surf']),
-        'P_desired': state['P_desired'][::-1],
-        'ind_b': 1000,
-        'max_resync_failures': 2**40,
-        'species_names': state['species_names'][::-1],
-        'maintain_toa_pressure': 1,
-    }
-    for key, value in invalid_values.items():
-        invalid_state = copy.deepcopy(state)
-        invalid_state[key] = value
+    before = fresh.model_state().to_dict()
+    invalid_states = []
+    for key, value in (
+            ('P_desired', state.gas_giant['P_desired'][::-1]),
+            ('ind_b', 1000), ('P_ref', 2.0e6),
+            ('surface_partial_pressures', np.full(mask.size, np.nan))):
+        invalid = copy.deepcopy(state.to_dict())
+        invalid['gas_giant'][key] = value
+        invalid_states.append(invalid)
+    invalid = state.to_dict()
+    invalid['photochem']['planet_mass'] *= 2
+    invalid_states.append(invalid)
+    for invalid in invalid_states:
         try:
-            fresh.initialize_from_dict(invalid_state)
+            fresh.initialize_from_state(GasGiantState.from_dict(invalid))
+        except (ValueError, PhotoException):
+            pass
+        else:
+            raise AssertionError('Invalid gas-giant state was accepted')
+        assert fresh.wrk.robust_stepper_initialized
+        _assert_state_dict_equal(fresh.model_state().photochem.to_dict(), before['photochem'])
+        assert np.array_equal(fresh.gdat.P_desired, before['gas_giant']['P_desired'])
+    for invalid in ({'temperature': np.ones(20)}, dict(state.to_dict(), schema_version=0)):
+        try:
+            GasGiantState.from_dict(invalid)
         except ValueError:
             pass
         else:
-            raise AssertionError(f'Invalid saved {key} was accepted')
-        assert fresh.wrk.robust_stepper_initialized
-        assert np.array_equal(fresh.wrk.usol, usol_before)
-        assert np.array_equal(fresh.var.temperature, temperature_before)
+            raise AssertionError('Old or invalid schema was accepted')
+    for invalid in (state.to_dict(), state.photochem):
+        try:
+            fresh.initialize_from_state(invalid)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError('Wrong state type was accepted')
+    fresh.robust_step()
+    assert fresh.wrk.nsteps_total == 1
     fresh.destroy_stepper()
 
-    # The installed prescription can differ from the full climate metadata.
-    # Restoring above its original top must retain its constant extension.
+    # A candidate rejected by native preparation must preserve an ordinary
+    # stepper as well as the destination boundary prescription.
+    ordinary = _make_initialized_gas_giant(mode=1)
+    ordinary.var.toa_pressure_maintenance.enabled = False
+    ordinary.initialize_stepper(ordinary.wrk.usol)
+    before = ordinary.model_state().to_dict()
+    invalid = copy.deepcopy(before)
+    invalid['photochem']['planet_radius'][...] = 1.0e200
+    invalid['gas_giant']['surface_partial_pressures'] *= 0.8
+    try:
+        ordinary.initialize_from_state(GasGiantState.from_dict(invalid))
+    except PhotoException:
+        pass
+    else:
+        raise AssertionError('Invalid derived gravity was accepted')
+    _assert_state_dict_equal(ordinary.model_state().photochem.to_dict(), before['photochem'])
+    assert np.array_equal(ordinary.model_state().gas_giant['surface_partial_pressures'],
+                          before['gas_giant']['surface_partial_pressures'])
+    assert ordinary.step() > 0.0
+    ordinary.destroy_stepper()
+
+    # Subsequent climate exchange still works after a fresh-object restore.
+    sol = fresh.return_atmosphere_climate_grid()
+    gases = fresh.dat.species_names[fresh.dat.np:fresh.dat.nq]
+    fresh.reinitialize_to_new_climate_PT(
+        sol['pressure'], sol['temperature'], sol['Kzz'],
+        {name: sol[name] for name in gases})
+    assert np.array_equal(fresh.gdat.P_clima_grid, sol['pressure'])
+
+    # Both synchronization modes retain saved mismatch and base-API profile
+    # replacements, rather than reinstalling the original climate prescription.
     for mode in (0, 1):
         source = _make_initialized_gas_giant(mode=mode)
         source.update_vertical_grid(TOA_pressure=0.04)
         profile = source.var.press_temp_edd_profile
-        assert source.wrk.pressure[-1] < profile.pressure[-1]
-        assert source.wrk.pressure[-1] > source.var.toa_pressure_maintenance.target_pressure / 3.0
-        snapshot = source.model_state_to_dict()
-        destination = _make_initialized_gas_giant(mode=mode)
-        destination.initialize_from_dict(snapshot)
-        np.testing.assert_allclose(destination.var.temperature, source.var.temperature, rtol=1e-8)
-        np.testing.assert_allclose(destination.var.edd, source.var.edd, rtol=1e-8)
-        for key in ('pressure', 'temperature', 'edd'):
-            expected = snapshot['press_temp_edd_profile'][key]
-            assert np.array_equal(getattr(destination.var.press_temp_edd_profile, key), expected)
-            view_copy = getattr(profile, key)
-            view_copy[:] = -1.0
-            assert np.array_equal(getattr(profile, key), expected)
-            assert not np.shares_memory(getattr(destination.var.press_temp_edd_profile, key), expected)
-            try:
-                setattr(profile, key, expected)
-            except AttributeError:
-                pass
-            else:
-                raise AssertionError(f'Installed profile {key} is writable')
-        assert destination.var.press_temp_edd_profile.trop_p == profile.trop_p
-
-        # A base-API replacement must also round-trip without being replaced
-        # by the original climate-grid prescription.
-        replacement_pressure = np.array([2.0 * profile.pressure[0], 0.5 * profile.pressure[-1]])
-        replacement_temperature = np.array([330.0, 200.0])
-        replacement_edd = np.array([2.0e5, 8.0e6])
         source.set_press_temp_edd_profile(
-            replacement_pressure, replacement_temperature, replacement_edd,
-            trop_p=-2.0, mode=mode, maintain_toa_pressure=False,
-        )
-        snapshot = source.model_state_to_dict()
-        destination.initialize_from_dict(snapshot)
-        np.testing.assert_allclose(destination.var.temperature, source.var.temperature, rtol=1e-8)
-        np.testing.assert_allclose(destination.var.edd, source.var.edd, rtol=1e-8)
-        assert destination.var.press_temp_edd_profile.trop_p == -2.0
-        assert np.array_equal(destination.var.press_temp_edd_profile.pressure, replacement_pressure)
+            np.array([2.0 * profile.pressure[0], 0.5 * profile.pressure[-1]]),
+            np.array([330., 200.]), np.array([2.0e5, 8.0e6]),
+            trop_p=-2.0, mode=mode, maintain_toa_pressure=False)
+        snapshot = source.model_state()
+        if mode == 0:
+            raw = snapshot.photochem.to_dict()
+            raw['temperature'][1:] += 1.0
+            snapshot.photochem = EvoAtmosphereState.from_dict(raw)
+        destination = _make_initialized_gas_giant(mode=mode)
+        destination.initialize_from_state(snapshot)
+        _assert_state_dict_equal(destination.model_state().photochem.to_dict(),
+                                 snapshot.photochem.to_dict())
         assert np.array_equal(destination.gdat.P_desired, source.gdat.P_desired)
 
-        destination.initialize_robust_stepper(destination.wrk.usol)
-        usol_before = destination.wrk.usol.copy()
-        for key, value in (
-                ('pressure', replacement_pressure[::-1]),
-                ('temperature', np.array([330.0])),
-                ('edd', np.array([2.0e5, np.nan])),
-                ('trop_p', np.nan), ('trop_p', 1.0)):
-            invalid_state = copy.deepcopy(snapshot)
-            invalid_state['press_temp_edd_profile'][key] = value
-            try:
-                destination.initialize_from_dict(invalid_state)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError(f'Invalid installed profile {key} was accepted')
-            assert destination.wrk.robust_stepper_initialized
-            assert np.array_equal(destination.wrk.usol, usol_before)
-        destination.robust_step()
-        assert destination.wrk.nsteps_total == 1
-        destination.destroy_stepper()
-        destination.clear_press_temp_edd_profile()
-        for key in ('pressure', 'temperature', 'edd'):
-            assert getattr(destination.var.press_temp_edd_profile, key).size == 0
+    # Prescribed pressures are captured directly, even when the current
+    # bottom cell has not yet been prepared with a newly assigned boundary.
+    fixed_index = np.flatnonzero(pc.var.lowerboundcond == photochem.PressureBC)[0]
+    fixed_name = pc.dat.species_names[fixed_index]
+    prescribed = 0.8 * pc.var.lower_fix_press[fixed_index]
+    pc.set_lower_bc(fixed_name, bc_type='press', press=prescribed)
+    fresh.initialize_from_state(pc.model_state())
+    assert fresh.var.lower_fix_press[fixed_index] == prescribed
+    assert fresh.wrk.usol[fixed_index, 0] != pc.wrk.usol[fixed_index, 0]
+    pc.set_lower_bc(fixed_name, bc_type='flux', flux=0.0)
+    try:
+        pc.model_state()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('An unsupported gas boundary was silently omitted')
 
-    # Particle radii affect the physical model and belong to the saved state.
+    # Particle radii and pressure-aware custom optics use the base snapshot.
     particles = _make_initialized_gas_giant(mechanism_file=zahnle_earth)
     radius = particles.var.particle_radius
     radius[:] = np.linspace(1.0e-4, 3.0e-4, particles.var.nz)
     particles.var.particle_radius = radius
-    particle_state = particles.model_state_to_dict()
+    pressure = np.array([1.0e8, 1.0e-3])
+    dtau = np.full((2, 2), 0.01)
+    particles.set_custom_optical_properties(
+        np.array([100., 1000.]), pressure, dtau, 0.5 * np.ones_like(dtau),
+        np.zeros_like(dtau), 2)
+    particles.prep_atmosphere(particles.wrk.usol)
+    particle_state = particles.model_state()
     particle_fresh = EvoAtmosphereGasGiant(
         zahnle_earth, fixture_file("sun.txt"), 5.972e27, 6.371e8,
-        nz=20, data_dir=str(DATA_DIR),
-    )
-    particle_fresh.initialize_from_dict(particle_state)
+        nz=20, data_dir=str(DATA_DIR))
+    particle_fresh.initialize_from_state(particle_state)
     assert np.array_equal(particle_fresh.var.particle_radius, radius)
-    assert np.allclose(particle_fresh.wrk.usol, particles.wrk.usol)
+    _assert_state_dict_equal(particle_fresh.model_state().photochem.to_dict(),
+                             particle_state.photochem.to_dict())
 
 
 def test_initialize_atmosphere_z_no_particles():
@@ -1186,8 +1392,142 @@ def test_wrapper():
         pl.integrated_total_production-pl.integrated_total_loss
     )
 
+def test_custom_optical_properties():
+    """External optics remap with hydrostatic pressure and survive restarts."""
+    pc = EvoAtmosphere(zahnle_earth, fixture_file("settings.yaml"),
+                       fixture_file("sun.txt"), fixture_file("atmosphere.txt"))
+    wv = np.array([1.0, 1.0e9])
+    pressure = np.array([1.0e9, 1.0e-12])
+    dtau = np.full((2, 2), 1.0e-7)
+    w0 = np.full((2, 2), 0.5)
+    g0 = np.full((2, 2), 0.3)
+    pc.prep_atmosphere(pc.wrk.usol)
+    baseline = pc.wrk.optical_depth
+    pc.set_custom_optical_properties(wv, pressure, np.zeros_like(dtau), w0, g0, 2)
+    pc.prep_atmosphere(pc.wrk.usol)
+    np.testing.assert_allclose(pc.wrk.optical_depth, baseline)
+    for mode in (1, 2):
+        pc.set_custom_optical_properties(wv, pressure, dtau, w0, g0, mode)
+        pc.prep_atmosphere(pc.wrk.usol)
+        expected = 1.0e-7*pc.var.dz
+        if mode == 2:
+            expected /= pc.wrk.scale_height*np.log(10.0)
+        np.testing.assert_allclose(pc.wrk.tauc, np.broadcast_to(expected[:, None], pc.wrk.tauc.shape))
+        np.testing.assert_allclose(pc.wrk.w0c, 0.5)
+        np.testing.assert_allclose(pc.wrk.g0c, 0.3)
+        assert np.any(pc.wrk.optical_depth > baseline)
+
+    # Pressure dependence must use the hydrostatic coordinate and remap on prep.
+    pressure = np.array([pc.wrk.pressure_hydro[0], pc.wrk.pressure_hydro[-1]])
+    dtau[:] = [[1.0e-6, 1.0e-6], [1.0e-8, 1.0e-8]]
+    pc.set_custom_optical_properties(wv, pressure, dtau, w0, g0, 2)
+    pc.prep_atmosphere(pc.wrk.usol)
+    def check_mapping():
+        fraction = np.clip((np.log10(pc.wrk.pressure_hydro)-np.log10(pressure[1])) /
+                           np.log10(pressure[0]/pressure[1]), 0.0, 1.0)
+        expected = (1.0e-8 + fraction*(1.0e-6-1.0e-8))*pc.var.dz/(pc.wrk.scale_height*np.log(10.0))
+        np.testing.assert_allclose(pc.wrk.tauc, np.broadcast_to(expected[:, None], pc.wrk.tauc.shape))
+    check_mapping()
+    state = pc.model_state()
+    saved = state.to_dict()
+    assert int(saved['schema_version']) == 2
+    assert int(saved['optics_enabled']) == 1
+    np.testing.assert_array_equal(saved['optics_dtau'], dtau)
+    dtau[0, 0] = 999.0
+    np.testing.assert_array_equal(state.to_dict()['optics_dtau'], saved['optics_dtau'])
+    dtau[:] = saved['optics_dtau']
+
+    pc.update_vertical_grid(TOA_alt=1.02*pc.var.top_atmos)
+    check_mapping()
+    trial = pc.wrk.usol
+    trial *= 1.01
+    pc.prep_atmosphere(trial)
+    check_mapping()
+    for restored in (EvoAtmosphereState.from_dict(saved), state):
+        pc.unset_custom_optical_properties()
+        pc.initialize_from_state(restored)
+        check_mapping()
+    with tempfile.TemporaryDirectory() as tmp:
+        filename = Path(tmp) / 'optics.h5'
+        state.save_to_h5(filename)
+        loaded = EvoAtmosphereState(filename)
+        _assert_state_dict_equal(loaded.to_dict(), saved)
+        pc.initialize_from_state(loaded)
+        check_mapping()
+
+    # Nonsquare arrays exercise the common metadata/array layout and constructor.
+    nonsquare = copy.deepcopy(saved)
+    nonsquare['optics_wavelength'] = np.array([1.0, 100.0, 1000.0, 1.0e9])
+    nonsquare['optics_pressure'] = np.array([1.0e9, 1.0e3, 1.0e-8])
+    sequence = np.arange(12, dtype=float).reshape(3, 4)
+    nonsquare['optics_dtau'] = (sequence + 1)*1.0e-8
+    nonsquare['optics_w0'] = 0.1 + 0.05*sequence
+    nonsquare['optics_g0'] = -0.8 + 0.1*sequence
+    imported = EvoAtmosphereState.from_dict(nonsquare)
+    _assert_state_dict_equal(imported.to_dict(), nonsquare)
+    with tempfile.TemporaryDirectory() as tmp:
+        filename = Path(tmp) / 'nonsquare-optics.h5'
+        imported.save_to_h5(filename)
+        _assert_state_dict_equal(EvoAtmosphereState(filename).to_dict(), nonsquare)
+    for key, value in (
+        ('optics_enabled', np.array(2)),
+        ('optics_tau_mode', np.array(0)),
+        ('optics_dtau', -nonsquare['optics_dtau']),
+        ('optics_dtau', np.zeros((4, 3))),
+        ('optics_w0', np.full((3, 4), 1.1)),
+        ('optics_g0', np.full((3, 4), np.nan)),
+        ('optics_pressure', nonsquare['optics_pressure'][::-1]),
+    ):
+        invalid = copy.deepcopy(nonsquare)
+        invalid[key] = value
+        _expect_state_error(EvoAtmosphereState.from_dict, invalid)
+    # Disabled snapshots cannot carry nonempty optical arrays.
+    disabled = pc.model_state().to_dict()
+    disabled['optics_enabled'] = np.array(0, dtype=np.int32)
+    _expect_state_error(EvoAtmosphereState.from_dict, disabled)
+
+    # Invalid prescriptions leave the installed input and derived arrays intact.
+    for kwargs in (dict(tau_mode=0), dict(P=pressure[::-1]),
+                   dict(dtau=-dtau), dict(w0=2*w0+1), dict(g0=4*g0),
+                   dict(wv=wv[:1]), dict(dtau=np.zeros((1, 2)))):
+        args = dict(wv=wv, P=pressure, dtau=dtau, w0=w0, g0=g0, tau_mode=2)
+        args.update(kwargs)
+        _expect_state_error(pc.set_custom_optical_properties, **args)
+        np.testing.assert_array_equal(pc.model_state().to_dict()['optics_dtau'], saved['optics_dtau'])
+        check_mapping()
+    for field in ('tauc', 'w0c', 'g0c'):
+        assert not hasattr(pc.var, field)
+        try:
+            setattr(pc.wrk, field, np.zeros_like(pc.wrk.tauc))
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError('Derived optics must not be writable')
+    pc.initialize_stepper(pc.wrk.usol)
+    _expect_state_error(pc.set_custom_optical_properties, wv, pressure, dtau, w0, g0, 2)
+    _expect_state_error(pc.unset_custom_optical_properties)
+    pc.destroy_stepper()
+    pc.unset_custom_optical_properties()
+    pc.prep_atmosphere(pc.wrk.usol)
+    assert np.all(pc.wrk.tauc == 0.0)
+    # Schema-1 states are explicitly unsupported.
+    old = {key: value for key, value in saved.items() if not key.startswith('optics_')}
+    old['schema_version'] = np.array(1, dtype=np.int32)
+    _expect_state_error(EvoAtmosphereState.from_dict, old)
+    no_particles = EvoAtmosphere(fixture_file("no_particle_test.yaml"),
+                                fixture_file("test_settings_minimal.yaml"),
+                                fixture_file("sun.txt"), data_dir=str(DATA_DIR))
+    no_particles.set_custom_optical_properties(wv, pressure, dtau, w0, g0, 1)
+    z = np.array([0.0, 5.0e6, 1.0e7])
+    no_particles.initialize_atmosphere_z(z, np.array([300., 240., 180.]),
+                                        np.full(3, 1.0e6), 1.0e6, {"H2": np.ones(3)})
+    assert no_particles.model_state().to_dict()['optics_enabled']
+    assert np.all(no_particles.wrk.tauc > 0.0)
+
+
 def main():
 
+    test_custom_optical_properties()
     test_package_version_ownership()
     test_runtime_data_defaults()
     test_packaged_solar_spectrum()
@@ -1195,6 +1535,9 @@ def main():
     test_exposed_photochem_state()
     test_solver_controls_api()
     test_static_construction()
+    test_model_state_round_trips()
+    test_model_state_errors()
+    test_model_state_short_lived_species()
     test_toa_pressure_maintenance_api()
     test_persistent_profile_controls_toa_maintenance()
     test_robust_initial_toa_pressure_preflight()

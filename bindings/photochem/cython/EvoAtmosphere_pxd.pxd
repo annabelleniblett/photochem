@@ -2,6 +2,7 @@ cimport ProductionLoss_pxd as pl_pxd
 cimport PhotochemData_pxd as dat_pxd
 cimport PhotochemVars_pxd as var_pxd
 cimport PhotochemWrk_pxd as wrk_pxd
+cimport EvoAtmosphereState_pxd as state_pxd
 from libcpp cimport bool
 cdef extern from "<stdbool.h>":
   pass
@@ -18,6 +19,8 @@ cdef extern EvoAtmosphere *allocate_evoatmosphere();
 cdef extern void deallocate_evoatmosphere(EvoAtmosphere *ptr);
 
 # subroutines
+cdef extern void evoatmosphere_model_state_wrapper(EvoAtmosphere *ptr, state_pxd.EvoAtmosphereState *state, char *err)
+cdef extern void evoatmosphere_initialize_from_state_wrapper(EvoAtmosphere *ptr, state_pxd.EvoAtmosphereState *state, char *err)
 cdef extern void evoatmosphere_create_wrapper(EvoAtmosphere *ptr, char *mechanism_file,
                                             char *settings_file, char *flux_file,
                                             char *atmosphere_txt, bool *atmosphere_txt_present,
@@ -83,3 +86,8 @@ cdef extern void evoatmosphere_robust_step_wrapper(EvoAtmosphere *ptr, bool *giv
 
 cdef extern void evoatmosphere_production_and_loss_wrapper(EvoAtmosphere *ptr, char *species, int *nq, 
                                                         int *nz, double *usol, pl_pxd.ProductionLoss **pl_ptr, char *err)
+
+cdef extern void evoatmosphere_set_custom_optical_properties_wrapper(EvoAtmosphere *ptr,
+    int *nw, double *wv, int *np, double *P, int *n1, int *n2, double *dtau,
+    int *w1, int *w2, double *w0, int *g1, int *g2, double *g0, int *tau_mode, char *err)
+cdef extern void evoatmosphere_unset_custom_optical_properties_wrapper(EvoAtmosphere *ptr, char *err)

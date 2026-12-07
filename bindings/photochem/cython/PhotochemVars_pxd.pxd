@@ -17,6 +17,14 @@ ctypedef double (*binary_diffusion_fcn)(double mu_i, double mubar, double T)
 
 cdef extern void photochemvars_nz_get(PhotochemVars *ptr, int *nz)
 
+cdef extern void photochem_pressure_bc_get(int *val)
+
+cdef extern void photochemvars_lowerboundcond_get_size(PhotochemVars *ptr, int *dim1)
+cdef extern void photochemvars_lowerboundcond_get(PhotochemVars *ptr, int *dim1, int *arr)
+
+cdef extern void photochemvars_lower_fix_press_get_size(PhotochemVars *ptr, int *dim1)
+cdef extern void photochemvars_lower_fix_press_get(PhotochemVars *ptr, int *dim1, double *arr)
+
 cdef extern void photochemvars_top_atmos_get(PhotochemVars *ptr, double *val)
 
 cdef extern void photochemvars_bottom_atmos_get(PhotochemVars *ptr, double *val)
@@ -59,18 +67,6 @@ cdef extern void photochemvars_z_get(PhotochemVars *ptr, int *dim1, double *z)
 
 cdef extern void photochemvars_dz_get_size(PhotochemVars *ptr, int *dim1)
 cdef extern void photochemvars_dz_get(PhotochemVars *ptr, int *dim1, double *dz)
-
-cdef extern void photochemvars_tauc_get_size(PhotochemVars *ptr, int *dim1, int *dim2)
-cdef extern void photochemvars_tauc_get(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
-cdef extern void photochemvars_tauc_set(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
-
-cdef extern void photochemvars_w0c_get_size(PhotochemVars *ptr, int *dim1, int *dim2)
-cdef extern void photochemvars_w0c_get(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
-cdef extern void photochemvars_w0c_set(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
-
-cdef extern void photochemvars_g0c_get_size(PhotochemVars *ptr, int *dim1, int *dim2)
-cdef extern void photochemvars_g0c_get(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
-cdef extern void photochemvars_g0c_set(PhotochemVars *ptr, int *dim1, int *dim2, double *val)
 
 cdef extern void photochemvars_max_error_reinit_attempts_get(PhotochemVars *ptr, int *val)
 cdef extern void photochemvars_max_error_reinit_attempts_set(PhotochemVars *ptr, int *val)
@@ -171,3 +167,11 @@ cdef extern void pressuretempeddprofile_temperature_get(PressureTempEddProfile *
 cdef extern void pressuretempeddprofile_edd_get_size(PressureTempEddProfile *ptr, int *dim1)
 cdef extern void pressuretempeddprofile_edd_get(PressureTempEddProfile *ptr, int *dim1, double *arr)
 cdef extern void pressuretempeddprofile_trop_p_get(PressureTempEddProfile *ptr, double *val)
+
+cdef extern void photochemvars_surface_albedo_get(PhotochemVars *ptr, double *val)
+
+cdef extern void photochemvars_surface_albedo_set(PhotochemVars *ptr, double *val)
+
+cdef extern void photochemvars_photon_scale_factor_get(PhotochemVars *ptr, double *val)
+
+cdef extern void photochemvars_photon_scale_factor_set(PhotochemVars *ptr, double *val)

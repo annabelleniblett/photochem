@@ -1,8 +1,8 @@
 program test_api
   ! This executable contains focused correctness and error-behavior checks for
   ! public EvoAtmosphere operations. See tests/README.md.
-  use photochem, only: EvoAtmosphere, dp
-  use photochem_test_paths, only: test_file, data_file, data_dir
+  use photochem, only: EvoAtmosphere, EvoAtmosphereState, dp
+  use photochem_test_paths, only: test_file, data_file, output_file, data_dir
   implicit none
 
   call test()
@@ -11,7 +11,10 @@ program test_api
 contains
 
   subroutine test()
+    call test_custom_optical_properties()
     call test_initialization_state()
+    call test_model_state()
+    call test_model_state_hdf5()
     call test_initialize_atmosphere_z()
     call test_initialize_atmosphere_p()
     call test_inferred_initialization_errors()
@@ -36,6 +39,568 @@ contains
     call test_update_vertical_grid_atomicity()
     call test_methods(data_file('reaction_mechanisms/zahnle_earth.yaml'))
     call test_methods(test_file('no_particle_test.yaml'))
+  end subroutine
+
+  subroutine test_custom_optical_properties()
+    use photochem_vars, only: CustomOpticalProperties
+    use photochem_enum, only: TAU_MODE_DZ, TAU_MODE_DLOG10P
+    type(CustomOpticalProperties) :: optics
+    character(:), allocatable :: err
+    real(dp) :: pressure(4), height(4), dz(4), tau(4,2), w0(4,2), g0(4,2)
+    real(dp) :: expected(4), input_dtau(2,2), input_w0(2,2), input_g0(2,2)
+    input_dtau(:,1) = [4.0_dp, 2.0_dp]
+    input_dtau(:,2) = [8.0_dp, 4.0_dp]
+    input_w0 = 0.5_dp
+    input_g0 = 0.3_dp
+    call optics%set_custom_optical_properties([100.0_dp, 300.0_dp], [100.0_dp, 1.0_dp], &
+      input_dtau, input_w0, input_g0, TAU_MODE_DZ, err)
+    if (allocated(err)) stop 1
+    ! The type owns copies, and a rejected replacement preserves the prescription.
+    input_dtau = -1.0_dp
+    if (any(optics%dtau < 0.0_dp)) error stop 'Optics did not copy the input arrays'
+    call optics%set_custom_optical_properties([100.0_dp, 300.0_dp], [100.0_dp, 1.0_dp], &
+      input_dtau, input_w0, input_g0, TAU_MODE_DZ, err)
+    if (.not.allocated(err)) error stop 'Invalid optical prescription was accepted'
+    if (any(optics%dtau < 0.0_dp)) error stop 'Failed setter changed the optical prescription'
+    pressure = [1000.0_dp, 10.0_dp, 1.0_dp, 0.1_dp]
+    height = [1.0e6_dp, 2.0e6_dp, 3.0e6_dp, 4.0e6_dp]
+    dz = 1.0e5_dp
+    expected = [4.0_dp, 3.0_dp, 2.0_dp, 2.0_dp]*dz
+    optics%tau_mode = TAU_MODE_DZ
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-expected) > 1.0e-8_dp)) error stop 'Incorrect pressure mapping'
+    if (any(abs(tau(:,2)-2.0_dp*expected) > 1.0e-8_dp)) error stop 'Incorrect wavelength mapping'
+    if (any(abs(w0-0.5_dp) > 1.0e-12_dp)) error stop 'Incorrect custom albedo'
+    ! Repeated calls reuse the cache; different wavelength grids must rebuild
+    ! it even if the number of wavelength bins is unchanged.
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-expected) > 1.0e-8_dp)) error stop 'Cached interpolation changed'
+    call optics%evaluate([150.0_dp, 250.0_dp, 350.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-1.5_dp*expected) > 1.0e-8_dp)) error stop 'Changed wavelengths used a stale cache'
+    block
+      real(dp) :: tau_one(4,1), albedo_one(4,1), asymmetry_one(4,1)
+      call optics%evaluate([50.0_dp, 150.0_dp], pressure, height, dz, tau_one, albedo_one, asymmetry_one, err)
+      if (allocated(err)) stop 1
+      if (any(abs(tau_one(:,1)-expected) > 1.0e-8_dp)) error stop 'Changed bin count used a stale cache'
+    end block
+
+    ! Replacing inputs invalidates an existing cache. Failed setters preserve it.
+    input_dtau(:,1) = [12.0_dp, 6.0_dp]
+    input_dtau(:,2) = [24.0_dp, 12.0_dp]
+    call optics%set_custom_optical_properties([100.0_dp, 300.0_dp], [100.0_dp, 1.0_dp], &
+      input_dtau, input_w0, input_g0, TAU_MODE_DZ, err)
+    if (allocated(err)) stop 1
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-3.0_dp*expected) > 1.0e-8_dp)) error stop 'Replacement used a stale cache'
+    call optics%set_custom_optical_properties([100.0_dp, 300.0_dp], [100.0_dp, 1.0_dp], &
+      -input_dtau, input_w0, input_g0, TAU_MODE_DZ, err)
+    if (.not.allocated(err)) error stop 'Invalid cached replacement was accepted'
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-3.0_dp*expected) > 1.0e-8_dp)) error stop 'Failed setter changed cached optics'
+    call optics%set_custom_optical_properties([100.0_dp, 300.0_dp], [100.0_dp, 1.0_dp], &
+      input_dtau/3.0_dp, input_w0, input_g0, TAU_MODE_DLOG10P, err)
+    if (allocated(err)) stop 1
+    optics%tau_mode = TAU_MODE_DLOG10P
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(abs(tau(:,1)-expected/(height*log(10.0_dp))) > 1.0e-12_dp)) then
+      error stop 'Incorrect per-decade conversion'
+    endif
+    ! Compare cached wavelength mapping and shared pressure weights with two-stage interpolation
+    ! on nonuniform source grids, including both extrapolation directions.
+    block
+      use futils, only: interp
+      real(dp) :: source_P(3), source_wv(4), edges(6), centers(5), target_P(4)
+      real(dp) :: input_tau(3,4), input_albedo(3,4), input_asymmetry(3,4)
+      real(dp) :: spectral_tau(3,5), spectral_albedo(3,5), spectral_asymmetry(3,5)
+      real(dp) :: reference_tau(4,5), reference_albedo(4,5), reference_asymmetry(4,5)
+      real(dp) :: actual_tau(4,5), actual_albedo(4,5), actual_asymmetry(4,5), width(4)
+      integer :: i, j, mode, ierr
+      source_P = [1.0e4_dp, 1.0e2_dp, 1.0e-2_dp]
+      source_wv = [100.0_dp, 200.0_dp, 400.0_dp, 800.0_dp]
+      edges = [10.0_dp, 50.0_dp, 150.0_dp, 350.0_dp, 650.0_dp, 1250.0_dp]
+      centers = 0.5_dp*(edges(:5)+edges(2:))
+      target_P = [1.0e6_dp, 1.0e3_dp, 1.0_dp, 1.0e-4_dp]
+      do j = 1,4
+        do i = 1,3
+          input_tau(i,j) = 0.1_dp*i**2+j**2
+          input_albedo(i,j) = 0.05_dp*i+0.01_dp*j
+          input_asymmetry(i,j) = -0.8_dp+0.1_dp*i+0.02_dp*j**2
+        enddo
+      enddo
+      do i = 1,3
+        call interp(centers, source_wv, input_tau(i,:), spectral_tau(i,:), ierr=ierr)
+        if (ierr /= 0) stop 1
+        call interp(centers, source_wv, input_albedo(i,:), spectral_albedo(i,:), ierr=ierr)
+        if (ierr /= 0) stop 1
+        call interp(centers, source_wv, input_asymmetry(i,:), spectral_asymmetry(i,:), ierr=ierr)
+        if (ierr /= 0) stop 1
+      enddo
+      do j = 1,5
+        call interp(log10(target_P(4:1:-1)), log10(source_P(3:1:-1)), spectral_tau(3:1:-1,j), reference_tau(4:1:-1,j), ierr=ierr)
+        if (ierr /= 0) stop 1
+        call interp(log10(target_P(4:1:-1)), log10(source_P(3:1:-1)), spectral_albedo(3:1:-1,j), &
+                    reference_albedo(4:1:-1,j), ierr=ierr)
+        if (ierr /= 0) stop 1
+        call interp(log10(target_P(4:1:-1)), log10(source_P(3:1:-1)), spectral_asymmetry(3:1:-1,j), &
+                    reference_asymmetry(4:1:-1,j), ierr=ierr)
+        if (ierr /= 0) stop 1
+      enddo
+      do mode = TAU_MODE_DZ,TAU_MODE_DLOG10P
+        call optics%set_custom_optical_properties(source_wv, source_P, input_tau, input_albedo, &
+                                                  input_asymmetry, mode, err)
+        if (allocated(err)) stop 1
+        call optics%evaluate(edges, target_P, height, dz, actual_tau, actual_albedo, actual_asymmetry, err)
+        if (allocated(err)) stop 1
+        width = dz
+        if (mode == TAU_MODE_DLOG10P) width = width/(height*log(10.0_dp))
+        do j = 1,5
+          if (any(abs(actual_tau(:,j)-reference_tau(:,j)*width) > &
+                  1.0e-12_dp*max(1.0_dp, abs(reference_tau(:,j)*width)))) then
+            error stop 'Cached extinction interpolation differs from two-stage interpolation'
+          endif
+        enddo
+        if (any(abs(actual_albedo-reference_albedo) > 1.0e-12_dp)) error stop 'Incorrect cached albedo interpolation'
+        if (any(abs(actual_asymmetry-reference_asymmetry) > 1.0e-12_dp)) error stop 'Incorrect cached asymmetry interpolation'
+      enddo
+      call optics%evaluate(edges, target_P, height(:3), dz, actual_tau, actual_albedo, actual_asymmetry, err)
+      if (.not.allocated(err)) error stop 'Incorrect target dimensions were accepted'
+    end block
+
+    call optics%unset_custom_optical_properties()
+    if (optics%enabled .or. allocated(optics%wavelength) .or. allocated(optics%pressure) .or. &
+        allocated(optics%dtau) .or. allocated(optics%w0) .or. allocated(optics%g0)) then
+      error stop 'Unset optics retained its input arrays'
+    endif
+    call optics%evaluate([50.0_dp, 150.0_dp, 450.0_dp], pressure, height, dz, tau, w0, g0, err)
+    if (allocated(err)) stop 1
+    if (any(tau /= 0.0_dp) .or. any(w0 /= 0.0_dp) .or. any(g0 /= 0.0_dp)) error stop 'Disabled optics not zero'
+  end subroutine
+
+  subroutine test_model_state()
+    use iso_c_binding, only: c_associated, c_ptr
+    use photochem_enum, only: PeriodicPressTempEdd, ContinuousPressTempEdd
+    use photochem_eqns, only: gravity
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    type(EvoAtmosphere) :: source, destination, empty_model
+    type(EvoAtmosphereState) :: saved, invalid, captured, constructed
+    character(:), allocatable :: err, mechanism
+    real(dp) :: P(2), T(2), edd(2), time
+    real(dp), allocatable :: expected_gravity(:)
+    type(c_ptr) :: stepper_before
+    logical :: give_up, converged
+    integer :: particles, mode
+
+    call empty_model%initialize_from_state(saved, err)
+    if (.not.allocated(err)) error stop 'Restore into an unconstructed model was accepted'
+    do particles = 0,1
+      mechanism = test_file('no_particle_test.yaml')
+      if (particles == 1) mechanism = data_file('reaction_mechanisms/zahnle_earth.yaml')
+      do mode = -1,1
+        source = EvoAtmosphere(mechanism, test_file('test_settings_minimal.yaml'), &
+                              test_file('sun.txt'), test_file('atmosphere.txt'), data_dir, err)
+        call check_model_state_error(err)
+        destination = EvoAtmosphere(mechanism, test_file('test_settings_minimal.yaml'), &
+                                   test_file('sun.txt'), data_dir, err)
+        call check_model_state_error(err)
+        captured = destination%model_state(err)
+        if (.not.allocated(err)) error stop 'Snapshot of an uninitialized atmosphere was accepted'
+
+        if (mode >= 0) then
+          P = [2.0_dp*source%wrk%surface_pressure*1.0e6_dp, &
+               0.5_dp*source%wrk%pressure_hydro(source%var%nz)]
+          T = [300.0_dp, 180.0_dp]
+          edd = [3.0e7_dp, 4.0e5_dp]
+          call source%set_press_temp_edd_profile(P, T, edd, mode=mode, &
+               maintain_toa_pressure=mode == ContinuousPressTempEdd, err=err)
+          call check_model_state_error(err)
+          ! Save a mismatch to ensure restoration does not remap either mode.
+          source%var%temperature = source%var%temperature*1.001_dp
+          source%var%edd = source%var%edd*1.002_dp
+        endif
+        if (particles == 1) source%var%particle_radius = source%var%particle_radius*1.1_dp
+        saved = source%model_state(err)
+        call check_model_state_error(err)
+        invalid = saved
+        constructed = model_state_from_fields(invalid, err)
+        call check_model_state_error(err)
+        if (any(constructed%usol /= saved%usol) .or. &
+            any(constructed%temperature /= saved%temperature) .or. &
+            any(constructed%particle_radius /= saved%particle_radius)) error stop 'Constructor changed primary arrays'
+        invalid%temperature = invalid%temperature + 1.0_dp
+        if (any(constructed%temperature /= saved%temperature)) error stop 'Constructor aliases input arrays'
+        if (mode >= 0) then
+          invalid%press_temp_edd_profile%temperature = T + 1.0_dp
+          if (any(constructed%press_temp_edd_profile%temperature /= T)) &
+            error stop 'Constructor aliases input profile arrays'
+        endif
+        saved = constructed
+        invalid = saved
+        invalid%nq = -1
+        constructed = model_state_from_fields(invalid, err)
+        if (.not.allocated(err)) error stop 'Constructor accepted invalid species counts'
+        invalid = saved
+        invalid%species_names(2) = invalid%species_names(1)
+        constructed = model_state_from_fields(invalid, err)
+        if (.not.allocated(err)) error stop 'Constructor accepted duplicate species names'
+        invalid = saved
+        invalid%usol = invalid%usol(:,:size(invalid%usol,2)-1)
+        constructed = model_state_from_fields(invalid, err)
+        if (.not.allocated(err)) error stop 'Constructor accepted inconsistent array shapes'
+        invalid = saved
+        invalid%z = invalid%z(:0)
+        constructed = model_state_from_fields(invalid, err)
+        if (.not.allocated(err)) error stop 'Constructor accepted an empty grid'
+        invalid = saved
+        invalid%dz(1) = -1.0_dp
+        constructed = model_state_from_fields(invalid, err)
+        if (.not.allocated(err)) error stop 'Constructor accepted invalid geometry'
+        if (mode >= 0) then
+          invalid = saved
+          deallocate(invalid%press_temp_edd_profile%pressure)
+          constructed = model_state_from_fields(invalid, err)
+          if (.not.allocated(err)) error stop 'Constructor accepted missing enabled profile data'
+        endif
+        source%var%temperature = source%var%temperature + 1.0_dp
+        if (any(saved%temperature == source%var%temperature)) error stop 'Snapshot aliases source arrays'
+        if (mode >= 0) then
+          source%var%press_temp_edd_profile%temperature = T + 1.0_dp
+          if (any(saved%press_temp_edd_profile%temperature /= T)) error stop 'Snapshot aliases profile arrays'
+        endif
+        ! The saved radius, rather than the constructor radius, sets gravity.
+        saved%planet_radius = saved%planet_radius*1.01_dp
+        saved%usol(saved%nq,2) = -1.0e-40_dp
+        constructed = model_state_from_fields(saved, err)
+        call check_model_state_error(err)
+        saved = constructed
+        destination%var%max_resync_failures = 7
+        call destination%initialize_from_state(saved, err)
+        call check_model_state_error(err)
+        if (.not.destination%atmosphere_initialized) error stop 'Restore did not initialize atmosphere'
+        if (destination%var%max_resync_failures /= 7) error stop 'Restore changed general solver settings'
+        if (destination%dat%planet_radius /= saved%planet_radius) error stop 'Restore lost radius'
+        if (any(destination%var%temperature /= saved%temperature) .or. &
+            any(destination%var%edd /= saved%edd) .or. &
+            any(destination%var%particle_radius /= saved%particle_radius) .or. &
+            any(destination%wrk%usol /= saved%usol)) error stop 'Restore changed primary arrays'
+        if (destination%var%press_temp_edd_profile%enabled .neqv. (mode >= 0)) &
+          error stop 'Restore lost profile enablement'
+        if (destination%var%toa_pressure_maintenance%enabled .neqv. &
+            (mode == ContinuousPressTempEdd)) error stop 'Restore lost TOA enablement'
+        if (allocated(expected_gravity)) deallocate(expected_gravity)
+        allocate(expected_gravity(destination%var%nz))
+        call gravity(saved%planet_radius, saved%planet_mass, saved%z, expected_gravity)
+        if (any(destination%var%grav /= expected_gravity)) error stop 'Restore did not regenerate gravity'
+        if (allocated(destination%var%gibbs_energy)) then
+          if (.not.all(ieee_is_finite(destination%var%gibbs_energy))) error stop 'Invalid restored thermodynamics'
+        endif
+
+        call destination%initialize_robust_stepper(destination%wrk%usol, err)
+        call check_model_state_error(err)
+        stepper_before = destination%wrk%sun%cvode_mem
+        captured = destination%model_state(err)
+        call check_model_state_error(err)
+        if (.not.c_associated(stepper_before, destination%wrk%sun%cvode_mem)) &
+          error stop 'Snapshot changed the active stepper'
+        invalid = saved
+        invalid%species_names(1) = 'incompatible'
+        call destination%initialize_from_state(invalid, err)
+        if (.not.allocated(err)) error stop 'Incompatible species were accepted'
+        invalid = saved
+        invalid%dz(1) = -1.0_dp
+        call destination%initialize_from_state(invalid, err)
+        if (.not.allocated(err)) error stop 'Invalid geometry was accepted'
+        invalid = saved
+        deallocate(invalid%usol)
+        call destination%initialize_from_state(invalid, err)
+        if (.not.allocated(err)) error stop 'Missing densities were accepted'
+        invalid = saved
+        invalid%planet_mass = invalid%planet_mass*1.01_dp
+        constructed = model_state_from_fields(invalid, err)
+        call check_model_state_error(err)
+        call destination%initialize_from_state(invalid, err)
+        if (.not.allocated(err)) error stop 'Incompatible planet mass was accepted'
+        invalid = saved
+        invalid%temperature = invalid%temperature(:size(invalid%temperature)-1)
+        call destination%initialize_from_state(invalid, err)
+        if (.not.allocated(err)) error stop 'Incompatible layer count was accepted'
+        if (mode >= 0) then
+          invalid = saved
+          deallocate(invalid%press_temp_edd_profile%pressure)
+          call destination%initialize_from_state(invalid, err)
+          if (.not.allocated(err)) error stop 'Missing enabled profile data were accepted'
+        endif
+        if (destination%dat%reverse) then
+          invalid = saved
+          invalid%temperature = 1.0e9_dp
+          call destination%initialize_from_state(invalid, err)
+          if (.not.allocated(err)) error stop 'Candidate with unsupported thermodynamics was accepted'
+        endif
+        if (.not.c_associated(stepper_before, destination%wrk%sun%cvode_mem)) &
+          error stop 'Validation failure destroyed the stepper'
+        if (any(destination%wrk%usol /= captured%usol)) error stop 'Validation failure changed densities'
+        call destination%initialize_from_state(saved, err)
+        call check_model_state_error(err)
+        if (c_associated(destination%wrk%sun%cvode_mem) .or. destination%wrk%robust_stepper_initialized) &
+          error stop 'Successful restore retained an active stepper'
+        captured = saved
+        call destination%initialize_robust_stepper(destination%wrk%usol, err)
+        call check_model_state_error(err)
+        call destination%robust_step(give_up, converged, err)
+        call check_model_state_error(err)
+        time = destination%wrk%tn
+        if (.not.ieee_is_finite(time) .or. time <= 0.0_dp) error stop 'Restored model could not step'
+        if (any(saved%temperature /= captured%temperature)) error stop 'Destination changed snapshot'
+      enddo
+    enddo
+
+    ! Short-lived gases occupy metadata entries but not rows of usol.
+    source = EvoAtmosphere(data_file('reaction_mechanisms/zahnle_earth.yaml'), &
+                           test_file('test_settings_short_lived.yaml'), &
+                           test_file('sun.txt'), test_file('atmosphere.txt'), data_dir, err)
+    call check_model_state_error(err)
+    saved = source%model_state(err)
+    call check_model_state_error(err)
+    constructed = model_state_from_fields(saved, err)
+    call check_model_state_error(err)
+    if (constructed%nsl /= 2 .or. size(constructed%usol,1) /= saved%nq .or. &
+        size(constructed%species_names) /= saved%nq+saved%nsl+2) error stop 'Constructor lost short-lived partition'
+    call source%initialize_from_state(constructed, err)
+    call check_model_state_error(err)
+
+    ! The primary-field constructor owns and validates custom optics too.
+    block
+      real(dp) :: opacity(2,2), albedo(2,2), asymmetry(2,2)
+      opacity = 1.0e-7_dp
+      albedo = 0.5_dp
+      asymmetry = 0.3_dp
+      call saved%custom_optical_properties%set_custom_optical_properties( &
+        [1.0_dp, 1.0e9_dp], [1.0e9_dp, 1.0e-12_dp], opacity, albedo, asymmetry, 2, err)
+      call check_model_state_error(err)
+      constructed = model_state_from_fields(saved, err)
+      call check_model_state_error(err)
+      if (.not.constructed%custom_optical_properties%enabled) error stop 'Constructor lost custom optics'
+      if (constructed%custom_optical_properties%tau_mode /= 2) error stop 'Constructor lost optical mode'
+      saved%custom_optical_properties%dtau = 2.0_dp*opacity
+      if (any(constructed%custom_optical_properties%dtau /= opacity)) error stop 'Constructor aliased custom optics'
+      invalid = saved
+      invalid%custom_optical_properties%dtau = -opacity
+      constructed = model_state_from_fields(invalid, err)
+      if (.not.allocated(err)) error stop 'Constructor accepted invalid custom optics'
+    end block
+
+  end subroutine
+
+  subroutine test_model_state_hdf5()
+    use h5fortran, only: hdf5_file
+    use hdf5, only: h5ldelete_f
+    type(EvoAtmosphere) :: source, destination
+    type(EvoAtmosphereState) :: saved, loaded, before, invalid
+    type(hdf5_file) :: h
+    character(:), allocatable :: err, filename, mechanism
+    real(dp) :: P(2), T(2), edd(2)
+    integer :: particles, mode, unit, status
+
+    filename = output_file('atmosphere-state.h5')
+    do particles = 0,1
+      mechanism = test_file('no_particle_test.yaml')
+      if (particles == 1) mechanism = data_file('reaction_mechanisms/zahnle_earth.yaml')
+      do mode = -1,1
+        source = EvoAtmosphere(mechanism, test_file('test_settings_minimal.yaml'), &
+                              test_file('sun.txt'), test_file('atmosphere.txt'), data_dir, err)
+        call check_model_state_error(err)
+        if (mode >= 0) then
+          P = [2.0_dp*source%wrk%surface_pressure*1.0e6_dp, &
+               0.5_dp*source%wrk%pressure_hydro(source%var%nz)]
+          T = [300.0_dp, 180.0_dp]
+          edd = [3.0e7_dp, 4.0e5_dp]
+          call source%set_press_temp_edd_profile(P, T, edd, mode=mode, &
+               maintain_toa_pressure=.true., err=err)
+          call check_model_state_error(err)
+          source%var%temperature = source%var%temperature*1.001_dp
+        endif
+        saved = source%model_state(err)
+        call check_model_state_error(err)
+        ! Also preserve allocated empty arrays in a disabled profile.
+        if (mode < 0) saved%press_temp_edd_profile%pressure = [real(dp) ::]
+        saved%press_temp_edd_profile%temperature_tol = 0.003_dp
+        saved%press_temp_edd_profile%edd_tol = 0.02_dp
+        saved%press_temp_edd_profile%extreme_factor = 8.0_dp
+        saved%press_temp_edd_profile%hydro_pressure = .false.
+        if (mode >= 0) then
+          saved%toa_pressure_maintenance%target_pressure = 0.2_dp
+          saved%toa_pressure_maintenance%pressure_factor = 2.0_dp
+          saved%toa_pressure_maintenance%extreme_pressure_factor = 7.0_dp
+        endif
+        saved%usol(saved%nq,2) = -1.0e-40_dp
+        call saved%save_to_h5(filename, err)
+        call check_model_state_error(err)
+        loaded = EvoAtmosphereState(filename, err)
+        call check_model_state_error(err)
+        call check_hdf5_state_equal(saved, loaded)
+        loaded%temperature = loaded%temperature + 1.0_dp
+        call loaded%initialize_from_h5(filename, err)
+        call check_model_state_error(err)
+        call check_hdf5_state_equal(saved, loaded)
+        destination = EvoAtmosphere(mechanism, test_file('test_settings_minimal.yaml'), &
+                                   test_file('sun.txt'), data_dir, err)
+        call check_model_state_error(err)
+        call destination%initialize_from_state(loaded, err)
+        call check_model_state_error(err)
+        if (any(destination%var%temperature /= saved%temperature)) error stop 'HDF5 restore resynced temperature'
+
+        invalid = saved
+        invalid%temperature(1) = -1.0_dp
+        call invalid%save_to_h5(filename, err)
+        if (.not.allocated(err)) error stop 'Saving invalid state was accepted'
+        loaded = EvoAtmosphereState(filename, err)
+        call check_model_state_error(err)
+        call check_hdf5_state_equal(saved, loaded)
+      enddo
+    enddo
+
+    before = loaded
+    call loaded%initialize_from_h5(test_file('does-not-exist.h5'), err)
+    if (.not.allocated(err)) error stop 'Missing state file was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call loaded%initialize_from_h5(test_file('sun.txt'), err)
+    if (.not.allocated(err)) error stop 'Non-HDF5 state file was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call h%open(filename, 'r+')
+    call h%write('schema_version', 999)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'Unsupported state schema was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call h%open(filename, 'r+')
+    call h%write('schema_version', 1)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'Schema-1 state was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call before%save_to_h5(filename, err)
+    call check_model_state_error(err)
+    call h%open(filename, 'r+')
+    call h%write('press_temp_edd_profile/enabled', 2)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'Invalid state boolean was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call before%save_to_h5(filename, err)
+    call check_model_state_error(err)
+    call h%open(filename, 'r+')
+    call h5ldelete_f(h%lid, 'atmosphere/temperature', status)
+    if (status /= 0) error stop 'Could not prepare malformed dataset test'
+    call h%write('atmosphere/temperature', [1,2])
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'Wrong state dataset type was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call before%save_to_h5(filename, err)
+    call check_model_state_error(err)
+    call h%open(filename, 'r+')
+    call h5ldelete_f(h%lid, 'atmosphere/temperature', status)
+    if (status /= 0) error stop 'Could not prepare malformed rank test'
+    call h%write('atmosphere/temperature', 300.0_dp)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'Wrong state dataset rank was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call before%save_to_h5(filename, err)
+    call check_model_state_error(err)
+    call h%open(filename, 'r+')
+    call h%write('atmosphere/temperature', -before%temperature)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'State file with invalid physical values was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call h%open(filename, 'w')
+    call h%write('schema_version', 2)
+    call h%close()
+    call loaded%initialize_from_h5(filename, err)
+    if (.not.allocated(err)) error stop 'State file with missing datasets was accepted'
+    call check_hdf5_state_equal(before, loaded)
+    call loaded%save_to_h5(output_file('missing-state-directory/state.h5'), err)
+    if (.not.allocated(err)) error stop 'Save into a missing directory was accepted'
+    open(newunit=unit, file=filename, status='old')
+    close(unit, status='delete')
+  end subroutine
+
+  subroutine check_hdf5_state_equal(a, b)
+    type(EvoAtmosphereState), intent(in) :: a, b
+    if (a%nq /= b%nq .or. a%ng /= b%ng .or. a%nsl /= b%nsl .or. &
+        any(a%species_names /= b%species_names) .or. a%planet_mass /= b%planet_mass .or. &
+        a%planet_radius /= b%planet_radius .or. a%bottom_atmos /= b%bottom_atmos .or. &
+        a%top_atmos /= b%top_atmos .or. a%trop_alt /= b%trop_alt .or. &
+        any(a%z /= b%z) .or. any(a%dz /= b%dz) .or. any(a%temperature /= b%temperature) .or. &
+        any(a%edd /= b%edd) .or. any(a%usol /= b%usol) .or. &
+        any(shape(a%particle_radius) /= shape(b%particle_radius)) .or. &
+        any(a%particle_radius /= b%particle_radius)) error stop 'HDF5 round trip changed state'
+    if ((a%press_temp_edd_profile%enabled .neqv. b%press_temp_edd_profile%enabled) .or. &
+        a%press_temp_edd_profile%mode /= b%press_temp_edd_profile%mode .or. &
+        (a%press_temp_edd_profile%hydro_pressure .neqv. b%press_temp_edd_profile%hydro_pressure) .or. &
+        a%press_temp_edd_profile%trop_p /= b%press_temp_edd_profile%trop_p .or. &
+        a%press_temp_edd_profile%temperature_tol /= b%press_temp_edd_profile%temperature_tol .or. &
+        a%press_temp_edd_profile%edd_tol /= b%press_temp_edd_profile%edd_tol .or. &
+        a%press_temp_edd_profile%extreme_factor /= b%press_temp_edd_profile%extreme_factor .or. &
+        (a%toa_pressure_maintenance%enabled .neqv. b%toa_pressure_maintenance%enabled) .or. &
+        a%toa_pressure_maintenance%target_pressure /= b%toa_pressure_maintenance%target_pressure .or. &
+        a%toa_pressure_maintenance%pressure_factor /= b%toa_pressure_maintenance%pressure_factor .or. &
+        a%toa_pressure_maintenance%extreme_pressure_factor /= b%toa_pressure_maintenance%extreme_pressure_factor) &
+      error stop 'HDF5 round trip changed configuration'
+    call check_hdf5_optional_array(a%press_temp_edd_profile%pressure, b%press_temp_edd_profile%pressure)
+    call check_hdf5_optional_array(a%press_temp_edd_profile%temperature, b%press_temp_edd_profile%temperature)
+    call check_hdf5_optional_array(a%press_temp_edd_profile%edd, b%press_temp_edd_profile%edd)
+  end subroutine
+
+  subroutine check_hdf5_optional_array(a, b)
+    real(dp), allocatable, intent(in) :: a(:), b(:)
+    if (allocated(a) .neqv. allocated(b)) error stop 'HDF5 changed array allocation'
+    if (.not.allocated(a)) return
+    if (size(a) /= size(b)) error stop 'HDF5 changed array shape'
+    if (any(a /= b)) error stop 'HDF5 changed array values'
+  end subroutine
+
+  function model_state_from_fields(fields, err) result(state)
+    type(EvoAtmosphereState), intent(in) :: fields
+    character(:), allocatable, intent(out) :: err
+    type(EvoAtmosphereState) :: state
+
+    state = EvoAtmosphereState( &
+      species_names=fields%species_names, &
+      nq=fields%nq, &
+      ng=fields%ng, &
+      nsl=fields%nsl, &
+      planet_mass=fields%planet_mass, &
+      bottom_atmos=fields%bottom_atmos, &
+      top_atmos=fields%top_atmos, &
+      trop_alt=fields%trop_alt, &
+      z=fields%z, &
+      dz=fields%dz, &
+      temperature=fields%temperature, &
+      edd=fields%edd, &
+      particle_radius=fields%particle_radius, &
+      usol=fields%usol, &
+      planet_radius=fields%planet_radius, &
+      press_temp_edd_profile=fields%press_temp_edd_profile, &
+      toa_pressure_maintenance=fields%toa_pressure_maintenance, &
+      custom_optical_properties=fields%custom_optical_properties, &
+      err=err &
+    )
+
+  end function
+
+  subroutine check_model_state_error(err)
+    character(:), allocatable, intent(in) :: err
+    if (allocated(err)) then
+      print *, err
+      stop 1
+    endif
   end subroutine
 
   subroutine test_update_vertical_grid_inputs()
