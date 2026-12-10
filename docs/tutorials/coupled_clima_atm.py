@@ -17,6 +17,11 @@
 # %% [markdown]
 # # Coupled Atmosphere-Climate Model
 
+# %% [markdown]
+# This tutorial constructs a one-dimensional coupled atmosphere-climate model for early Earth, evolves its chemistry to steady state, and analyzes the results.
+#
+# The radiative calculations for the climate are multithreaded, so the following cell limits them to four threads.
+
 # %%
 import time
 
@@ -27,6 +32,11 @@ from threadpoolctl import threadpool_limits
 from photochem.extensions.coupled import CoupledPhotochemistryClimate
 from photochem.utils import stars, zahnle_rx_and_thermo_files
 _ = threadpool_limits(limits=4)
+
+# %% [markdown]
+# Photochem's photochemical model is contained in the `EvoAtmosphere` class. Constructing an `EvoAtmosphere` requires three files: a chemical mechanism, a settings file, and a stellar-flux file.
+#
+# **Chemical mechanism:** Photochem includes the Zahnle reaction network. Here, we use `zahnle_rx_and_thermo_files` to create a subset of that network that contains H, He, N, O, C, and S chemistry.
 
 # %%
 zahnle_rx_and_thermo_files(
